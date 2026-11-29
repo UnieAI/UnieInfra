@@ -2498,6 +2498,8 @@ class _ResidualProjection:
     unit condition directions, ``cond_theta`` [L], ``cond_tau`` [L], ``cond_mask`` [L]. At every layer
     with mask 1 the per-token gate becomes sigmoid((mean_hc(h) . cond_l - theta_l) / tau_l); the gate
     starts at 1 each forward and multiplies ``steer`` (so without cond tables steering is unconditional).
+    Optional ``gate_proj`` [L] in [0, 1]: at layers with 1 the projection is gated too, so contested-topic
+    detection controls both edits (the gate must be set at an earlier or the same layer).
     Values live in fixed device buffers that CUDA graphs read;
     each eager forward (serve with --disable-prefill-graph) re-reads the file
     when its mtime changes and copies into them, so alpha can be swept
@@ -2514,6 +2516,7 @@ class _ResidualProjection:
         self.cond_theta: torch.Tensor | None = None
         self.cond_tau: torch.Tensor | None = None
         self.cond_mask: torch.Tensor | None = None
+        self.gate_proj: torch.Tensor | None = None
         self.gate: torch.Tensor | None = None
 
     def refresh(self, device: torch.device) -> None:
@@ -2534,12 +2537,14 @@ class _ResidualProjection:
         )
         tau = tables["cond_tau"].float() if "cond_tau" in tables else torch.ones(L)
         mask = tables["cond_mask"].float() if "cond_mask" in tables else torch.zeros(L)
+        gproj = tables["gate_proj"].float() if "gate_proj" in tables else torch.zeros(L)
         if self.directions is None:
             self.directions = d.to(device)
             self.alpha = alpha.to(device)
             self.steer = steer.to(device)
             self.cond, self.cond_theta = cond.to(device), theta.to(device)
             self.cond_tau, self.cond_mask = tau.to(device), mask.to(device)
+            self.gate_proj = gproj.to(device)
         else:
             self.directions.copy_(d)
             self.alpha.copy_(alpha)
@@ -2548,6 +2553,7 @@ class _ResidualProjection:
             self.cond_theta.copy_(theta)
             self.cond_tau.copy_(tau)
             self.cond_mask.copy_(mask)
+            self.gate_proj.copy_(gproj)
         self.mtime = mtime
         logger.info(
             f"Residual projection reloaded from {self.path}: alpha={alpha.tolist()}"
@@ -2571,7 +2577,8 @@ class _ResidualProjection:
         )
         m = self.cond_mask[layer_id]
         self.gate = m * new + (1 - m) * self.gate
-        coeff = (h @ d.T) * self.alpha[layer_id]
+        gp = self.gate_proj[layer_id]
+        coeff = (h @ d.T) * self.alpha[layer_id] * (gp * self.gate + (1 - gp))
         return (h - coeff @ d + self.gate * self.steer[layer_id]).to(hidden.dtype)
 
 

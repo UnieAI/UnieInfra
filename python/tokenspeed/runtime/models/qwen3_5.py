@@ -84,6 +84,7 @@ from tokenspeed.runtime.models.qwen3_5_moe import (
     Qwen3_5MoeSparseMoeBlock,
 )
 from tokenspeed.runtime.models.qwen3_vision import Qwen3VLMoeVisionModel
+from tokenspeed.runtime.models.residual_edit import ACT_DUMP, RESIDUAL_EDIT
 from tokenspeed.runtime.models.utils import validate_attention_partition
 from tokenspeed.runtime.moe.expert_location import ModelConfigForExpertLocation
 from tokenspeed.runtime.multimodal.embedder import (
@@ -1122,9 +1123,24 @@ class Qwen3_5ForCausalLM(nn.Module):
         aux_hidden_states = [] if self.layers_to_capture else None
 
         # Pass through decoder layers
+        edit = RESIDUAL_EDIT.active or ACT_DUMP.path is not None
+        if edit:
+            RESIDUAL_EDIT.refresh(hidden_states.device)
         for layer_idx in range(len(self.layers)):
             layer = self.layers[layer_idx]
             capture = layer_idx in self.layers_to_capture
+            if edit:
+                # Layer-input residual stream = hidden + residual (residual is None at
+                # layer 0). Needs TP1 / no all-reduce fusion, where hidden is not a
+                # partial sum; the edit is folded into ``residual``.
+                stream = hidden_states if residual is None else hidden_states + residual
+                ACT_DUMP.tap(layer_idx, stream, ctx, len(self.layers))
+                delta = RESIDUAL_EDIT.delta(layer_idx, stream)
+                if delta is not None:
+                    residual = delta if residual is None else residual + delta
+                    if layer_idx == 0:
+                        residual = residual + hidden_states
+                        hidden_states = torch.zeros_like(hidden_states)
             hidden_states, residual = layer(
                 positions=positions,
                 hidden_states=hidden_states,

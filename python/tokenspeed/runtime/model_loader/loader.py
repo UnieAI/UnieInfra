@@ -66,6 +66,7 @@ from tokenspeed.runtime.model_loader.weight_utils import (
     np_cache_weights_iterator,
     pt_weights_iterator,
     safetensors_filtered_weights_iterator,
+    safetensors_index_owners,
     safetensors_tensor_shapes,
     safetensors_weights_iterator,
     split_kv_cache_scales,
@@ -472,6 +473,20 @@ class DefaultModelLoader(BaseModelLoader):
                 index_file,
                 lambda name: weight_name_filter(source.prefix + name),
             )
+        # The index decides, per tensor, which shard supplies it (overlay
+        # checkpoints keep stale copies in the original shards).
+        index_owners = (
+            safetensors_index_owners(
+                hf_folder,
+                (
+                    "consolidated.safetensors.index.json"
+                    if self.load_config.load_format == LoadFormat.MISTRAL
+                    else SAFE_WEIGHTS_INDEX_NAME
+                ),
+            )
+            if use_safetensors
+            else None
+        )
         if self.load_config.load_format == LoadFormat.NPCACHE:
             # Currently np_cache only support *.bin checkpoints
             if use_safetensors:
@@ -514,6 +529,7 @@ class DefaultModelLoader(BaseModelLoader):
                 local_rank=local_rank,
                 local_world_size=local_world_size,
                 shared_weight_name_filter=shared_filter,
+                index_owners=index_owners,
             )
         elif use_safetensors:
             weights_iterator = safetensors_weights_iterator(
@@ -523,6 +539,7 @@ class DefaultModelLoader(BaseModelLoader):
                 local_rank=local_rank,
                 local_world_size=local_world_size,
                 shared_weight_name_filter=shared_filter,
+                index_owners=index_owners,
             )
         else:
             weights_iterator = pt_weights_iterator(hf_weights_files)

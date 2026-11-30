@@ -327,6 +327,7 @@ class TestWeightLoaderPrefetch:
                                     local_rank=0,
                                     local_world_size=1,
                                     shared_weight_name_filter=None,
+                                    index_owners=None,
                                 )
                             )
                         else:
@@ -336,6 +337,7 @@ class TestWeightLoaderPrefetch:
                                 local_rank=0,
                                 local_world_size=1,
                                 shared_weight_name_filter=None,
+                                index_owners=None,
                             )
                         try:
                             next(iterator)

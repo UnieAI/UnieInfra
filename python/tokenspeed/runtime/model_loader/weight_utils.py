@@ -369,6 +369,49 @@ def filter_duplicate_safetensors_files(
     return hf_weights_files
 
 
+def safetensors_index_owners(hf_folder: str, index_file: str) -> dict[str, str] | None:
+    """Map each indexed weight name to the shard path the index assigns it to.
+
+    The index is authoritative per tensor: an overlay checkpoint can keep the
+    original shards (for example as symlinks) and add a shard holding updated
+    copies of a few tensors, pointing only those names at the new shard. The
+    stale copies left in the original shards must then be skipped.
+
+    Args:
+        hf_folder: Checkpoint directory containing ``index_file``.
+        index_file: Safetensors index file name.
+
+    Returns:
+        ``{weight_name: os.path.join(hf_folder, shard_name)}``, or ``None``
+        when the checkpoint has no index (every tensor is then taken).
+    """
+    index_file_name = os.path.join(hf_folder, index_file)
+    if not os.path.isfile(index_file_name):
+        return None
+    with open(index_file_name) as f:
+        weight_map = json.load(f)["weight_map"]
+    return {
+        name: os.path.join(hf_folder, shard_name)
+        for name, shard_name in weight_map.items()
+    }
+
+
+def _owned_by(index_owners: dict[str, str] | None, name: str, path: str) -> bool:
+    """True unless the index assigns ``name`` to a shard other than ``path``.
+
+    Names absent from the index are kept, like shards absent from it.
+    """
+    return index_owners is None or index_owners.get(name, path) == path
+
+
+def _log_unowned(skipped: int) -> None:
+    if skipped:
+        logger.info(
+            f"Skipped {skipped} checkpoint tensors whose index entry points to "
+            "another shard (overlay checkpoint)."
+        )
+
+
 def filter_safetensors_files_by_weight_names(
     hf_weights_files: list[str],
     hf_folder: str,
@@ -763,6 +806,7 @@ def safetensors_weights_iterator(
     local_rank: int,
     local_world_size: int,
     shared_weight_name_filter: Callable[[str], bool] | None,
+    index_owners: dict[str, str] | None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files.
 
@@ -778,6 +822,10 @@ def safetensors_weights_iterator(
     ``shared_weight_name_filter`` selects immutable tensors whose backing
     file must be mapped shared and writable for host registration; ``None``
     keeps the normal safetensors storage.
+
+    ``index_owners`` (from ``safetensors_index_owners``) makes the index
+    authoritative per tensor: a tensor is yielded only from the shard the
+    index assigns it to. ``None`` yields every tensor of every file.
     """
     if decryption_key:
         yield from safetensors_encrypted_weights_iterator(
@@ -798,6 +846,7 @@ def safetensors_weights_iterator(
         )
         prefetcher.start()
 
+    skipped = 0
     try:
         for file_idx, st_file in enumerate(
             tqdm(
@@ -820,9 +869,14 @@ def safetensors_weights_iterator(
             )
             if prefetcher is not None:
                 _madvise_sequential(result.values())
-            yield from result.items()
+            for name, tensor in result.items():
+                if _owned_by(index_owners, name, st_file):
+                    yield name, tensor
+                else:
+                    skipped += 1
             if prefetcher is not None:
                 prefetcher.advance(file_idx)
+        _log_unowned(skipped)
     finally:
         if prefetcher is not None:
             prefetcher.close()
@@ -837,6 +891,7 @@ def safetensors_filtered_weights_iterator(
     local_rank: int,
     local_world_size: int,
     shared_weight_name_filter: Callable[[str], bool] | None,
+    index_owners: dict[str, str] | None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Yield accepted tensors one at a time via ``get_tensor``, never load_file.
 
@@ -844,6 +899,8 @@ def safetensors_filtered_weights_iterator(
     with ordinary weights. Rejected keys are not materialized.
     Accepted keys selected by ``shared_weight_name_filter`` use a shared
     writable mapping while remaining immutable to the model.
+    ``index_owners`` works as in ``safetensors_weights_iterator``; skipped
+    stale copies are never materialized.
     """
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
@@ -857,6 +914,7 @@ def safetensors_filtered_weights_iterator(
             local_world_size=local_world_size,
         )
         prefetcher.start()
+    skipped = 0
     try:
         for file_idx, st_file in enumerate(
             tqdm(
@@ -868,11 +926,20 @@ def safetensors_filtered_weights_iterator(
         ):
             if prefetcher is not None:
                 prefetcher.wait_file(file_idx)
+
+            def owned_and_accepted(name: str, st_file: str = st_file) -> bool:
+                nonlocal skipped
+                if not _owned_by(index_owners, name, st_file):
+                    skipped += 1
+                    return False
+                return accept(name)
+
             yield from _safetensors_file_weights(
-                st_file, accept, shared_weight_name_filter
+                st_file, owned_and_accepted, shared_weight_name_filter
             )
             if prefetcher is not None:
                 prefetcher.advance(file_idx)
+        _log_unowned(skipped)
     finally:
         if prefetcher is not None:
             prefetcher.close()

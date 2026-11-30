@@ -396,12 +396,18 @@ def safetensors_index_owners(hf_folder: str, index_file: str) -> dict[str, str] 
     }
 
 
-def _owned_by(index_owners: dict[str, str] | None, name: str, path: str) -> bool:
-    """True unless the index assigns ``name`` to a shard other than ``path``.
+def _owned_by(
+    index_owners: dict[str, str] | None, indexed_files: set[str], name: str, path: str
+) -> bool:
+    """Whether ``name`` should be taken from shard ``path``.
 
-    Names absent from the index are kept, like shards absent from it.
+    For a shard the index lists, only the tensors the index assigns to it are
+    taken (a name the index assigns elsewhere, or drops, is a stale copy).
+    Shards absent from the index (auxiliary files) keep all their tensors.
     """
-    return index_owners is None or index_owners.get(name, path) == path
+    if index_owners is None or path not in indexed_files:
+        return True
+    return index_owners.get(name) == path
 
 
 def _log_unowned(skipped: int) -> None:
@@ -847,6 +853,7 @@ def safetensors_weights_iterator(
         prefetcher.start()
 
     skipped = 0
+    indexed_files = set(index_owners.values()) if index_owners is not None else set()
     try:
         for file_idx, st_file in enumerate(
             tqdm(
@@ -870,7 +877,7 @@ def safetensors_weights_iterator(
             if prefetcher is not None:
                 _madvise_sequential(result.values())
             for name, tensor in result.items():
-                if _owned_by(index_owners, name, st_file):
+                if _owned_by(index_owners, indexed_files, name, st_file):
                     yield name, tensor
                 else:
                     skipped += 1
@@ -915,6 +922,7 @@ def safetensors_filtered_weights_iterator(
         )
         prefetcher.start()
     skipped = 0
+    indexed_files = set(index_owners.values()) if index_owners is not None else set()
     try:
         for file_idx, st_file in enumerate(
             tqdm(
@@ -929,7 +937,7 @@ def safetensors_filtered_weights_iterator(
 
             def owned_and_accepted(name: str, st_file: str = st_file) -> bool:
                 nonlocal skipped
-                if not _owned_by(index_owners, name, st_file):
+                if not _owned_by(index_owners, indexed_files, name, st_file):
                     skipped += 1
                     return False
                 return accept(name)

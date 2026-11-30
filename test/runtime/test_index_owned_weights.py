@@ -118,7 +118,29 @@ def test_without_index_every_copy_is_yielded():
         assert len(seen["b"]) == 2
 
 
-def test_names_missing_from_index_are_kept():
+def test_name_dropped_from_index_is_skipped_in_indexed_shards():
+    """Removing a name from the index removes the tensor (e.g. a dropped scale)."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        files, expected = _overlay_checkpoint(tmpdir)
+        index = os.path.join(tmpdir, "model.safetensors.index.json")
+        meta = json.load(open(index))
+        del meta["weight_map"]["c"]
+        json.dump(meta, open(index, "w"))
+        owners = safetensors_index_owners(tmpdir, "model.safetensors.index.json")
+        seen = _collect(
+            safetensors_weights_iterator(
+                files,
+                local_rank=0,
+                local_world_size=1,
+                shared_weight_name_filter=None,
+                index_owners=owners,
+            )
+        )
+        del expected["c"]
+        _assert_overlay_loaded(seen, expected)
+
+
+def test_shards_absent_from_index_keep_all_tensors():
     with tempfile.TemporaryDirectory() as tmpdir:
         files, _ = _overlay_checkpoint(tmpdir)
         extra = os.path.join(tmpdir, "extra.safetensors")

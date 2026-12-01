@@ -62,6 +62,7 @@ from tokenspeed.runtime.layers.quantization.inkling2 import (
 )
 from tokenspeed.runtime.layers.quantization.modelopt_mixed import normalize_quant_algo
 from tokenspeed.runtime.utils import get_colorful_logger
+from tokenspeed.runtime.utils.common import is_integrated_cuda_device
 
 logger = get_colorful_logger(__name__)
 
@@ -721,13 +722,11 @@ def _pretouch_checkpoint_enabled() -> bool:
     forced = os.environ.get("TOKENSPEED_SAFETENSORS_PRETOUCH")
     if forced is not None:
         return forced == "1"
-    if sys.platform != "linux" or not torch.cuda.is_available():
-        return False
-    try:
-        props = torch.cuda.get_device_properties(torch.cuda.current_device())
-        return bool(getattr(props, "is_integrated", False))
-    except (RuntimeError, AssertionError):
-        return False
+    return (
+        sys.platform == "linux"
+        and torch.cuda.is_available()
+        and is_integrated_cuda_device(torch.cuda.current_device())
+    )
 
 
 def _pretouch(tensors: Iterable[torch.Tensor]) -> None:

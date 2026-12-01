@@ -23,6 +23,7 @@
 
 import ctypes
 import fnmatch
+import functools
 import glob
 import hashlib
 import importlib.util
@@ -708,6 +709,37 @@ def _madvise_sequential(tensors: Iterable[torch.Tensor]) -> None:
             )
 
 
+@functools.cache
+def _pretouch_checkpoint_enabled() -> bool:
+    """Whether checkpoint tensors are faulted in on the CPU before device copies.
+
+    On an integrated GPU (CPU and GPU share one memory pool, e.g. GB10) a
+    host-to-device copy straight from a safetensors mapping takes its page
+    faults inside the driver, which is far slower than faulting them on the
+    CPU. ``TOKENSPEED_SAFETENSORS_PRETOUCH`` = 1 / 0 forces it on / off.
+    """
+    forced = os.environ.get("TOKENSPEED_SAFETENSORS_PRETOUCH")
+    if forced is not None:
+        return forced == "1"
+    if sys.platform != "linux" or not torch.cuda.is_available():
+        return False
+    try:
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        return bool(getattr(props, "is_integrated", False))
+    except (RuntimeError, AssertionError):
+        return False
+
+
+def _pretouch(tensors: Iterable[torch.Tensor]) -> None:
+    """Fault in file-backed CPU tensors, one byte per page."""
+    for tensor in tensors:
+        if tensor.device.type != "cpu" or tensor.numel() <= 1:
+            continue
+        flat = tensor.reshape(-1).view(torch.uint8)
+        flat[:: mmap.PAGESIZE].sum()
+        flat[-1:].sum()
+
+
 def _safetensors_file_weights(
     path: str,
     accept: Callable[[str], bool],
@@ -818,6 +850,8 @@ def safetensors_weights_iterator(
                     )
                 )
             )
+            if shared_weight_name_filter is None and _pretouch_checkpoint_enabled():
+                _pretouch(result.values())
             if prefetcher is not None:
                 _madvise_sequential(result.values())
             yield from result.items()

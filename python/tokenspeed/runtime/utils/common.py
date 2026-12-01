@@ -147,7 +147,7 @@ def maybe_set_numa_aware_cpu_affinity(device_id: int) -> None:
 
 
 @functools.cache
-def _is_integrated_cuda_device(gpu_id: int) -> bool:
+def is_integrated_cuda_device(gpu_id: int) -> bool:
     """Whether the CUDA device shares one physical memory pool with the CPU."""
     try:
         return bool(
@@ -185,7 +185,7 @@ def get_available_gpu_memory(
         if empty_cache:
             device_module.empty_cache()
         free_gpu_memory, total_gpu_memory = device_module.mem_get_info(gpu_id)
-        if device == "cuda" and _is_integrated_cuda_device(gpu_id):
+        if device == "cuda" and is_integrated_cuda_device(gpu_id):
             free_gpu_memory = min(psutil.virtual_memory().available, total_gpu_memory)
 
     if distributed:

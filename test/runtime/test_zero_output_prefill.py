@@ -81,6 +81,20 @@ def load_symbol(path, name, *, owner=None, **bindings):
     return scope[name]
 
 
+@pytest.mark.parametrize(
+    "lengths, expected",
+    [([5], [4]), ([5, 3, 1], [4, 7, 8]), ([2**31 - 3, 2], [2**31 - 4, 2**31 - 2])],
+)
+def test_last_packed_token_rows_fit_int32(lengths, expected):
+    last_rows = load_symbol(
+        RUNTIME + "execution/model_executor.py", "_last_packed_token_rows"
+    )
+    torch.testing.assert_close(
+        last_rows(torch.tensor(lengths, dtype=torch.int32)),
+        torch.tensor(expected, dtype=torch.int32),
+    )
+
+
 class SharedBufferSampler:
     def __init__(self):
         self.tokens = torch.empty(32, dtype=torch.int32)
@@ -149,6 +163,7 @@ def test_sampling_preserves_request_parameters_and_shared_outputs(
         bs=e + d,
         num_extends=e,
         decode_input_ids=None,
+        decode_query_indptr=None,
         output_layout=ForwardOutputLayout(e, p, d, width),
         sampled_top_k=0,
     )
@@ -212,7 +227,10 @@ def test_sampling_preserves_request_parameters_and_shared_outputs(
 
 def test_nan_and_oov_map_to_original_decode_rows():
     ctx = SimpleNamespace(
-        bs=3, num_extends=2, output_layout=ForwardOutputLayout(2, 1, 1, 2)
+        bs=3,
+        num_extends=2,
+        output_layout=ForwardOutputLayout(2, 1, 1, 2),
+        decode_query_indptr=None,
     )
     guard = NanGuard(3, "cpu")
     logits = torch.zeros(3, 16)
@@ -240,21 +258,10 @@ def test_dspark_anchors_do_not_read_or_write_incomplete_prefill():
         next_tokens,
         starts,
         num_prefill_outputs=1,
+        decode_query_indptr=None,
     )
     assert next_tokens.tolist() == [[11] * 3, [-7] * 3, [22] * 3]
     assert starts.tolist() == [51]
-
-
-def test_zero_decoder_rows_do_not_select_a_padded_graph():
-    import bisect
-
-    bucket = load_symbol(
-        RUNTIME + "execution/prefill_graph.py",
-        "_decoder_bucket",
-        owner="PrefillGraph",
-        bisect=bisect,
-    )
-    assert bucket(SimpleNamespace(decoder_buckets=[16, 32, 64]), 0) is None
 
 
 @pytest.mark.parametrize("width", [1, 3])
@@ -349,6 +356,7 @@ def test_selected_logits_do_not_gather_original_input_indices():
     )
     hidden = torch.arange(16).view(2, 8).float()
     processor = SimpleNamespace(
+        _sampled_shard_start=None,
         _query_shard=lambda metadata: None,
         _resolve_logits_layout_plan=lambda *args: None,
         _get_logits=lambda h, *args, **kwargs: h,
@@ -370,70 +378,44 @@ def test_zero_decoder_attention_still_runs_the_global_producer():
         source_shard=None,
         query_shard=None,
     )
-    forward = load_symbol(
-        RUNTIME + "models/deepseek_v41.py",
-        "_layer_forward",
-        owner="DeepseekV41Attention",
-        _row_plan=lambda *args: plan,
-        current_forward_ctx=lambda: None,
-    )
+    path = RUNTIME + "models/deepseek_v41.py"
+    owner = "DeepseekV41Attention"
+    backend = SimpleNamespace(can_stage_attention=lambda ctx: False)
     writes = []
-    attention = SimpleNamespace(
-        layer_id=20,
-        ced_decoder_start=20,
-        _write_global_kv=lambda hidden, *args, **kwargs: writes.append(hidden.clone()),
-    )
+
+    class CPUAttention:
+        n_local_heads, head_dim = 1, 8
+        layer_id = ced_decoder_start = 20
+        fused_q_weight = None
+        forward = load_symbol(
+            path,
+            "forward",
+            owner=owner,
+            DeepseekV41AttentionBackend=type(backend),
+            is_breakable_capture_active=lambda: False,
+        )
+        _uses_fused_attention = load_symbol(path, "_uses_fused_attention", owner=owner)
+        _attention = load_symbol(
+            path,
+            "_attention",
+            owner=owner,
+            _row_plan=lambda *args: plan,
+            current_forward_ctx=lambda: None,
+        )
+
+        def _write_global_kv(self, hidden, *args, **kwargs):
+            writes.append(hidden.clone())
+
     hidden = torch.randn(4, 8)
-    output = forward(
-        attention,
+    output = CPUAttention().forward(
         positions,
         hidden,
-        SimpleNamespace(attn_backend=None, forward_mode=object()),
+        SimpleNamespace(attn_backend=backend, forward_mode=object()),
         reduce_output=True,
     )
     assert output.shape == (0, 8)
     torch.testing.assert_close(writes[0], hidden)
     assert len(writes) == 1
-
-
-@pytest.mark.parametrize(
-    "capturing, extend, layer_id, index_group, kvp, expected",
-    [
-        (True, True, 19, (0,), 1, "split"),
-        (True, True, 21, (0,), 1, "split"),
-        (True, True, 20, (0,), 1, "layer"),
-        (True, False, 19, (0,), 1, "layer"),
-        (False, True, 19, (0,), 1, "layer"),
-        (True, True, 19, (0, 1, 2, 3), 1, "layer"),
-        (True, True, 19, (0,), 2, "layer"),
-    ],
-)
-def test_captured_extend_splits_attention_where_rows_stay_token_local(
-    capturing, extend, layer_id, index_group, kvp, expected
-):
-    """The split runs only where every pre/post-attention op is token-local.
-
-    The narrowing layer changes the row count, and indexer QCP and KVP
-    partition rows by request, so each keeps the whole-layer break.
-    """
-    forward = load_symbol(
-        RUNTIME + "models/deepseek_v41.py",
-        "forward",
-        owner="DeepseekV41Attention",
-        is_breakable_capture_active=lambda: capturing,
-    )
-    attention = SimpleNamespace(
-        layer_id=layer_id,
-        ced_decoder_start=20,
-        _captured_extend_forward=lambda *args: "split",
-        _layer_forward=lambda *args: "layer",
-    )
-    backend = SimpleNamespace(
-        spec=SimpleNamespace(indexer_query_group=index_group), kvp_size=kvp
-    )
-    mode = SimpleNamespace(is_extend=lambda: extend)
-    ctx = SimpleNamespace(attn_backend=backend, forward_mode=mode)
-    assert forward(attention, None, None, ctx, True) == expected
 
 
 def test_zero_decoder_skips_layers_and_normalization():
@@ -444,6 +426,7 @@ def test_zero_decoder_skips_layers_and_normalization():
         ced_decoder_start=20,
         dspark_capture_layers=(19, 20, 39),
         mapping=SimpleNamespace(attn=SimpleNamespace(has_dp=False)),
+        _prepare_prefill_stage=lambda ctx, rows, *, decoder: None,
     )
     state = SimpleNamespace(
         rows=0,
@@ -478,6 +461,7 @@ def test_identity_sampling_keeps_backend_buffer_aliases(decode):
         bs=2,
         num_extends=0 if decode else 2,
         decode_input_ids=None,
+        decode_query_indptr=None,
         output_layout=(
             ForwardOutputLayout(0, 0, 2, 1)
             if decode
@@ -576,6 +560,8 @@ def test_idle_graph_grammar_adds_an_identity_batch():
 
 
 def test_drafter_future_inputs_keep_original_request_rows():
+    from contextlib import nullcontext
+
     from tokenspeed.runtime.execution.types import ForwardLogprobs
 
     forward = load_symbol(
@@ -583,6 +569,9 @@ def test_drafter_future_inputs_keep_original_request_rows():
         "_forward_step",
         owner="ModelExecutor",
         ForwardLogprobs=ForwardLogprobs,
+        drafter_accept_lengths=load_symbol(
+            RUNTIME + "execution/model_executor.py", "drafter_accept_lengths"
+        ),
     )
     future_inputs = torch.full((6, 3), 77, dtype=torch.int32)
     draft_tokens = torch.tensor(
@@ -595,6 +584,7 @@ def test_drafter_future_inputs_keep_original_request_rows():
         tree_spec=None,
         capturable_grammar=None,
         dspark_context_producer=None,
+        forward_step=SimpleNamespace(draft_overlap=None),
         attn_backend=SimpleNamespace(
             prepare_cache_batch=lambda *args, **kwargs: None,
             writeback_accepted_kv=lambda *args: None,
@@ -602,6 +592,7 @@ def test_drafter_future_inputs_keep_original_request_rows():
         device_module=SimpleNamespace(current_stream=lambda: None),
         drafter=SimpleNamespace(
             prepare_target_forward=lambda ctx: None,
+            target_forward_context=lambda ctx: nullcontext(),
             rewrite_verify_outputs=lambda ctx, output_tokens, accept_lengths: None,
             run=lambda **kwargs: draft_tokens,
         ),
@@ -625,7 +616,10 @@ def test_drafter_future_inputs_keep_original_request_rows():
         _record_draft_final_cache_step=lambda num_extends: None,
     )
     ctx = SimpleNamespace(
-        bs=4, num_extends=2, output_layout=ForwardOutputLayout(2, 1, 2, 3)
+        bs=4,
+        num_extends=2,
+        output_layout=ForwardOutputLayout(2, 1, 2, 3),
+        decode_query_indptr=None,
     )
     forward(executor, 4, ctx, None)
     assert future_inputs.tolist() == [
@@ -679,13 +673,15 @@ def test_layout_and_decoder_metadata_agree_on_current_prefill_target(
     )
     backend = SimpleNamespace(
         device="cpu",
-        # No KV parallelism: a single rank plans every request.
         kvp_size=1,
+        _local_decode_selections={},
         spec_num_tokens=2,
         spec=SimpleNamespace(sliding_window_tokens=2, max_query_tokens=32),
         _swa_plans={},
+        _prefill_layouts={},
+        _prefill_kv_batch=None,
         _prepared_selections={},
-        _local_decode_selections={},
+        _prepared_swa_writes={},
         _decode_schedules={},
         _index_geometry={},
         sparse_topk={},

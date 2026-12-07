@@ -31,6 +31,11 @@ import textwrap
 import pytest
 import torch
 
+# NVIDIA-only (SM90 / SM12x) kernels and selection.
+pytestmark = pytest.mark.skipif(
+    torch.version.hip is not None, reason="NVIDIA-only kernels"
+)
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_flashinfer_fa2_extend import (  # noqa: E402
     _build_extend_inputs,

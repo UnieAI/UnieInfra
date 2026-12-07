@@ -53,11 +53,11 @@ V41_PREFILL_QUERY_TILE = 2048
 # Upper bound on index-score rows per CTA passed to dsv41.index_topk. Kernels
 # pick their own chunk up to it (gfx950 uses up to 1024 at long histories).
 V41_INDEX_SCORE_CHUNK = 1024
-# ROCm packs 32 tail rows per page so the tail table is 16x narrower: its
+# TOKENSPEED_V41_TAIL_ROWS=32 (ROCm, opt-in) packs 32 tail rows per page so the tail table is 16x narrower: its
 # per-step host pack/upload scaled with the full history at 2 rows. The v4
 # (Hopper) packings below only fit 2-row pages.
 V41_TAIL_ROWS = (
-    int(os.environ.get("TOKENSPEED_V41_TAIL_ROWS", "32")) if torch.version.hip else 2
+    int(os.environ.get("TOKENSPEED_V41_TAIL_ROWS", "2")) if torch.version.hip else 2
 )
 if V41_TAIL_ROWS not in (2, 32):
     raise ValueError("TOKENSPEED_V41_TAIL_ROWS must be 2 or 32")

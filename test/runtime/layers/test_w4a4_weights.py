@@ -79,7 +79,7 @@ def test_expert_shards_and_required_flatquant_parameters(transposed, strategy):
     assert flatquant_factors(512) == (16, 32)
 
 
-def _config(bits, *, input_symmetric=True, input_dynamic=True, input_strategy="token"):
+def _config(bits, *, input_symmetric=True, input_dynamic=True):
     return ct.CompressedTensorsConfig.from_config(
         {
             "format": "int-quantized",
@@ -97,7 +97,7 @@ def _config(bits, *, input_symmetric=True, input_dynamic=True, input_strategy="t
                         "num_bits": bits,
                         "type": "int",
                         "symmetric": input_symmetric,
-                        "strategy": input_strategy,
+                        "strategy": "token",
                         "dynamic": input_dynamic,
                     },
                 }
@@ -110,14 +110,10 @@ def test_quant_config_int4_int8_and_gpu_boundary(monkeypatch):
     monkeypatch.setattr(ct, "current_platform", lambda: SimpleNamespace(is_npu=True))
     assert _config(4).moe_weight_dtype() == "int4"
     assert _config(8).moe_weight_dtype() == "int8"
-    # compressed-tensors rejects static per-token activations while parsing, so
-    # the static case uses a per-tensor scale to reach this guard.
-    for kwargs in (
-        {"input_symmetric": False},
-        {"input_dynamic": False, "input_strategy": "tensor"},
-    ):
-        with pytest.raises(ValueError, match="unsupported"):
-            _config(4, **kwargs).moe_weight_dtype()
+    with pytest.raises(ValueError, match="unsupported"):
+        _config(4, input_symmetric=False).moe_weight_dtype()
+    with pytest.raises(ValueError, match="unsupported|static token quantization"):
+        _config(4, input_dynamic=False).moe_weight_dtype()
     # MoE-only W4A4 must not override the shared Linear scheme.
     config = _config(8)
     config.target_scheme_map["Moe"] = _config(4).target_scheme_map["Linear"]
@@ -128,37 +124,15 @@ def test_quant_config_int4_int8_and_gpu_boundary(monkeypatch):
         _config(4).moe_weight_dtype()
 
 
-def test_w4a4_plan_selects_only_the_fused_kernel():
+def test_ascend_common_registry_leaves_int4_apply_to_the_model():
     pytest.importorskip("torch_npu")
-    import tokenspeed_kernel
+    from tokenspeed_kernel.registry import KernelRegistry
 
     if not torch.npu.is_available():
         pytest.skip("requires Ascend registration")
-    plan = tokenspeed_kernel.moe_plan(
-        "int4",
-        input_dtype=torch.bfloat16,
-        activation="swiglu",
-        routing_mode="precomputed_topk",
-        a2a_backend="none",
-        ep_size=16,
-        ispp=1024,
-        hidden=512,
-        swiglu_form="standard",
-        activation_clamped=False,
-        expert_id_repeats=True,
-        internal_activation_dtype="int4",
-        with_bias=False,
-        solution="flash_npu_chain",
-        fast_math=True,
-        combine_order="rank",
-        ep_token_layout=None,
-        features=frozenset(),
-    )
-    assert plan["apply_kernel_name"] == "ascend_int4_precomputed_moe_apply"
-    assert plan["solution"] == "flash_npu_chain"
-    assert plan["supports_precomputed_topk"]
-    assert not plan["supports_deferred_finalize"]
-    assert not plan["supports_all_to_all_ep"]
+    registry = KernelRegistry.get()
+    assert registry.get_by_name("ascend_int8_precomputed_moe_apply") is not None
+    assert registry.get_by_name("ascend_int4_precomputed_moe_apply") is None
 
 
 def test_shared_weight_factory_keeps_flatquant_separate_from_smoothquant():

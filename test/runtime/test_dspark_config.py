@@ -37,6 +37,7 @@ from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.layers.attention.backends.paged.mha import MHAAttnBackend
 from tokenspeed.runtime.layers.attention.configs.base import (
     SoftmaxAttnConfig,
+    block_draft_is_causal,
     resolve_speculative_num_tokens,
 )
 from tokenspeed.runtime.layers.attention.configs.mla import MLAConfig
@@ -47,7 +48,10 @@ from tokenspeed.runtime.models.base.transformer_model import (
     notify_target_capture,
 )
 from tokenspeed.runtime.models.dspark import _get_markov_params
-from tokenspeed.runtime.utils.hf_transformers_utils import get_config
+from tokenspeed.runtime.utils.hf_transformers_utils import (
+    _convert_speculators_dspark_config,
+    get_config,
+)
 from tokenspeed.runtime.utils.server_args import ServerArgs
 from tokenspeed.runtime.utils.spec_block_geometry import (
     BLOCK_SPEC_RULES,
@@ -317,10 +321,13 @@ def test_geometry_applies_the_family_convention() -> None:
         SimpleNamespace(block_size=7), spec_num_tokens=4, spec_algorithm="DSPARK"
     ) == (4, 3)
     assert _resolve_block_geometry(SimpleNamespace(block_size=8), 4, "DFLASH") == (4, 3)
+    # A DFlash launch may also draft a wider block than its checkpoint's; a
+    # DSpark one may not.
+    assert _resolve_block_geometry(SimpleNamespace(block_size=5), 8, "DFLASH") == (8, 7)
 
-    with pytest.raises(ValueError, match=r"--speculative-num-steps 6"):
+    with pytest.raises(ValueError, match=r"--speculative-num-steps 7"):
         _resolve_block_geometry(
-            SimpleNamespace(block_size=7), spec_num_tokens=8, spec_algorithm="DFLASH"
+            SimpleNamespace(block_size=7), spec_num_tokens=9, spec_algorithm="DSPARK"
         )
 
 
@@ -341,6 +348,19 @@ def test_validate_shorter_widths_only_when_allowed() -> None:
     with pytest.raises(ValueError, match=r"at most"):
         validate_block_widths(
             "DSPARK", 7, num_steps=8, num_draft_tokens=9, allow_shorter=True
+        )
+
+
+def test_validate_wider_dflash_widths_only_when_allowed() -> None:
+    validate_block_widths(
+        "DFLASH", 5, num_steps=7, num_draft_tokens=8, allow_shorter=True
+    )
+
+    with pytest.raises(ValueError, match=r"--speculative-num-steps 4"):
+        validate_block_widths("DFLASH", 5, num_steps=7, num_draft_tokens=8)
+    with pytest.raises(ValueError, match=r"one more than the steps"):
+        validate_block_widths(
+            "DFLASH", 5, num_steps=7, num_draft_tokens=7, allow_shorter=True
         )
 
 
@@ -389,10 +409,23 @@ def test_model_config_checks_explicit_widths_against_the_checkpoint() -> None:
     assert _apply_block_spec_widths(args, cfg, cfg) == 8
     assert (args.speculative_num_steps, args.speculative_num_draft_tokens) == (7, 8)
 
-    with pytest.raises(ValueError, match=r"--speculative-num-steps 7"):
+    args = _spec_args("DFLASH", steps=3, draft_tokens=4, explicit=False)
+    assert _apply_block_spec_widths(args, cfg, cfg) == 8
+    assert (args.speculative_num_steps, args.speculative_num_draft_tokens) == (7, 8)
+
+    with pytest.raises(ValueError, match=r"--speculative-num-steps 8"):
         _apply_block_spec_widths(
-            _spec_args("DFLASH", steps=8, draft_tokens=9, explicit=True), cfg, cfg
+            _spec_args("DSPARK", steps=9, draft_tokens=10, explicit=True), cfg, cfg
         )
+
+
+def test_model_config_keeps_explicit_dflash_widths_wider_than_the_checkpoint() -> None:
+    """A block-5 DFlash2 checkpoint launched at 7 drafts."""
+    cfg = SimpleNamespace(dflash_config={"block_size": 5})
+    args = _spec_args("DFLASH", steps=7, draft_tokens=8, explicit=True)
+
+    assert _apply_block_spec_widths(args, cfg, cfg) == 5
+    assert (args.speculative_num_steps, args.speculative_num_draft_tokens) == (7, 8)
 
 
 def test_model_config_keeps_explicit_widths_shorter_than_the_checkpoint() -> None:
@@ -521,6 +554,79 @@ def test_non_spec_archs_still_get_the_nextn_rewrite(tmp_path) -> None:
 
 
 # --------------------------------------------------------------------------
+# Speculators-format checkpoints
+# --------------------------------------------------------------------------
+
+
+def _speculators_config(**overrides) -> dict:
+    """A trimmed Inferact/Kimi-K3.1-Pro-DSpark config.json."""
+    config = {
+        "architectures": ["DSparkDraftModel"],
+        "speculators_model_type": "dspark",
+        "aux_hidden_state_layer_ids": [76, 80, 84, 88, 92],
+        "block_size": 7,
+        "mask_token_id": 163839,
+        "markov_rank": 512,
+        "markov_head_type": "vanilla",
+        "sample_from_anchor": True,
+        "sliding_window_non_causal": False,
+        "target_hidden_size": None,
+        "transformer_layer_config": {
+            "model_type": "qwen3",
+            "hidden_size": 7168,
+            "intermediate_size": 14336,
+            "num_hidden_layers": 5,
+            "num_attention_heads": 96,
+            "num_key_value_heads": 16,
+            "head_dim": 64,
+            "layer_types": ["sliding_attention"] * 5,
+            "sliding_window": 2048,
+            "use_sliding_window": True,
+            "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+            "vocab_size": 163840,
+        },
+    }
+    config.update(overrides)
+    return config
+
+
+def test_speculators_dspark_config_maps_onto_dflash(tmp_path) -> None:
+    (tmp_path / "config.json").write_text(json.dumps(_speculators_config()))
+    config = get_config(str(tmp_path), trust_remote_code=False)
+    assert config.architectures == ["DSparkDraftModel"]
+    assert config.num_attention_heads == 96 and config.num_key_value_heads == 16
+    assert config.sliding_window == 2048
+    assert config.block_size == 7 and config.markov_rank == 512
+    # Hidden-states indices name the tapped layer plus one.
+    assert config.dflash_config == {
+        "mask_token_id": 163839,
+        "target_layer_ids": [75, 79, 83, 87, 91],
+        "causal": True,
+    }
+    assert block_draft_is_causal(config)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"sample_from_anchor": False},
+        {
+            "transformer_layer_config": {
+                **_speculators_config()["transformer_layer_config"],
+                "layer_types": ["sliding_attention", "full_attention"] * 2
+                + ["full_attention"],
+            }
+        },
+    ],
+)
+def test_speculators_dspark_config_rejects_what_the_drafter_cannot_serve(
+    overrides,
+) -> None:
+    with pytest.raises(ValueError):
+        _convert_speculators_dspark_config(_speculators_config(**overrides))
+
+
+# --------------------------------------------------------------------------
 # Sliding-window geometry of a windowed DSpark draft
 # --------------------------------------------------------------------------
 
@@ -572,6 +678,7 @@ def _draft_dtype(server_dtype: str, target_dtype: torch.dtype) -> object:
     server_args = SimpleNamespace(
         dtype=server_dtype,
         quantization=None,
+        speculative_algorithm=None,
         speculative_draft_model_quantization=None,
         trust_remote_code=True,
         revision=None,
@@ -580,6 +687,7 @@ def _draft_dtype(server_dtype: str, target_dtype: torch.dtype) -> object:
         max_model_len=262144,
         hf_overrides="{}",
         decode_monokernel=False,
+        speculative_draft_moe_quantization="none",
     )
     target = SimpleNamespace(
         dtype=target_dtype, hf_config=SimpleNamespace(architectures=[])

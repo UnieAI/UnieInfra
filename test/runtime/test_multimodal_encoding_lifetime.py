@@ -93,8 +93,6 @@ def test_last_prefill_chunk_drops_main_and_deepstack_encodings(device, deepstack
     def apply(prefix, length, ids):
         context = MultimodalForwardContext(
             mm_inputs=[inputs],
-            request_ids=["r0"],
-            request_pool_indices=[1],
             extend_prefix_lens=[prefix],
             extend_seq_lens=[length],
             max_encoder_tokens=8192,
@@ -137,8 +135,6 @@ def test_encoding_from_another_stream_is_consumed_and_released(device):
     consumer.wait_stream(producer)
     context = MultimodalForwardContext(
         mm_inputs=[MultimodalInputs(mm_items=[item], im_token_id=7)],
-        request_ids=["r0"],
-        request_pool_indices=[1],
         extend_prefix_lens=[0],
         extend_seq_lens=[4],
         max_encoder_tokens=8192,

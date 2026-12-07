@@ -23,7 +23,6 @@
 from __future__ import annotations
 
 import ctypes
-import logging
 import multiprocessing as mp
 import os
 import signal
@@ -164,8 +163,14 @@ def start_process_with_ready_pipe(
     return proc, reader
 
 
+_READY_WAIT_POLL_S = 0.2
+
+
 def receive_ready_messages(
-    readers: Sequence[Connection], procs: Sequence[mp.Process]
+    readers: Sequence[Connection],
+    procs: Sequence[mp.Process],
+    *,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> list[Any]:
     """Receive one message per reader, failing when any child exits or closes its pipe.
 
@@ -180,11 +185,15 @@ def receive_ready_messages(
     Args:
         readers: The read ends from ``start_process_with_ready_pipe``.
         procs: The processes, in the same order.
+        stop_requested: Optional predicate checked while waiting. Returning
+            True interrupts readiness detection and leaves cleanup to the
+            caller.
 
     Returns:
         The messages, in the order of ``readers``.
 
     Raises:
+        InterruptedError: ``stop_requested`` returned True during startup.
         RuntimeError: A process exited before every reader got its message,
             including one that had already reported, or closed its pipe
             while cleanup still runs: its peers may be waiting on it.
@@ -193,8 +202,16 @@ def receive_ready_messages(
     reader_indices = {reader: index for index, reader in enumerate(readers)}
     pending = set(readers)
     sentinels = {proc.sentinel: index for index, proc in enumerate(procs)}
-    while pending:
-        ready = connection.wait([*reader_indices, *sentinels])
+    waitables = [*reader_indices, *sentinels]
+    poll_timeout = _READY_WAIT_POLL_S if stop_requested is not None else None
+    while True:
+        if stop_requested is not None and stop_requested():
+            raise InterruptedError("Scheduler startup interrupted by shutdown request")
+        if not pending:
+            return messages
+        ready = connection.wait(waitables, timeout=poll_timeout)
+        if stop_requested is not None and stop_requested():
+            raise InterruptedError("Scheduler startup interrupted by shutdown request")
         for reader in [obj for obj in ready if obj in reader_indices]:
             index = reader_indices[reader]
             try:
@@ -209,7 +226,6 @@ def receive_ready_messages(
             pending.remove(reader)
         for index in [sentinels[obj] for obj in ready if obj in sentinels]:
             _raise_process_died(procs, index)
-    return messages
 
 
 def _raise_process_died(procs: Sequence[mp.Process], index: int) -> None:
@@ -219,18 +235,3 @@ def _raise_process_died(procs: Sequence[mp.Process], index: int) -> None:
         f"ready pipe before startup finished (exit code {proc.exitcode}). "
         "Please check if there are relevant logs."
     )
-
-
-# --- definitions restored from the pre-merge branch (D3-3) ---
-
-logger = logging.getLogger(__name__)
-
-
-def register_usr_signal():
-    parent_process = psutil.Process().parent()
-
-    def signal_handler(sig, frame):
-        logger.error("recv usr signal, kill usr signal to parent")
-        parent_process.send_signal(signal.SIGUSR1)
-
-    signal.signal(signal.SIGUSR1, signal_handler)

@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import functools
 import math
 import os
 from dataclasses import dataclass
 
 import torch
 from tokenspeed_kernel._triton import libdevice, tl, triton
+from tokenspeed_kernel.ops._triton_ptx import mul_rn_f32, rcp_approx_ftz_f32
 from tokenspeed_kernel.ops.layernorm._triton.gated_rmsnorm import (
+    GATED_RMSNORM_ROW_BLOCKS,
     gated_rmsnorm_kernel,
 )
 from tokenspeed_kernel.ops.quantization.triton import (
+    _fp8_swizzled_scale_offset,
     fp8_dequantize_unscaled,
     fp8_quantize_by_multiplier,
     fp8_token_multiplier,
@@ -19,31 +23,6 @@ from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enable
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 from tokenspeed_kernel.warmup import kernel_launcher
-
-
-@triton.jit
-def _fp8_swizzled_scale_offset(row, column, K_TILES: tl.constexpr):
-    # Equivalent to [Mtiles,4,32,Ktiles,4].transpose(1,3).contiguous().
-    return (
-        (row // 128 * K_TILES + column // 4) * 512
-        + row % 32 * 16
-        + row // 32 % 4 * 4
-        + column % 4
-    )
-
-
-@triton.jit
-def _mul_rn_f32(a, b):
-    # One IEEE round-to-nearest FP32 multiply that the compiler can neither
-    # contract into an FMA nor flush to zero.
-    return tl.inline_asm_elementwise(
-        "mul.rn.f32 $0, $1, $2;",
-        "=f,f,f",
-        [a, b],
-        dtype=tl.float32,
-        is_pure=True,
-        pack=1,
-    )
 
 
 @triton.jit
@@ -85,9 +64,9 @@ def _rmsnorm_kernel(
         if SCALE_INPUTS_BF16:
             # Each product is rounded to BF16, as an eager BF16 tensor times a
             # Python float is.
-            x = _mul_rn_f32(x, x_scale).to(tl.bfloat16).to(tl.float32)
+            x = mul_rn_f32(x, x_scale).to(tl.bfloat16).to(tl.float32)
             residual = (
-                _mul_rn_f32(residual, residual_scale).to(tl.bfloat16).to(tl.float32)
+                mul_rn_f32(residual, residual_scale).to(tl.bfloat16).to(tl.float32)
             )
         x += residual
         if ROUND_RESIDUAL_SUM_BF16:
@@ -212,8 +191,16 @@ def _rmsnorm_fused_parallel_kernel(
     stride_input2: tl.constexpr,
     stride_output2: tl.constexpr,
     eps: tl.constexpr,
+    codes1_ptr,
+    scales1_ptr,
+    stride_codes1: tl.constexpr,
+    stride_scales1: tl.constexpr,
+    fp8_eps,
+    fp8_min,
+    fp8_max,
     BLOCK1: tl.constexpr,
     BLOCK2: tl.constexpr,
+    QUANT1: tl.constexpr,
 ):
     row = tl.program_id(0)
 
@@ -226,6 +213,28 @@ def _rmsnorm_fused_parallel_kernel(
     weight1 = tl.load(weight1_ptr + offsets1, mask=mask1, other=0.0).to(tl.float32)
     output1 = input1 * tl.rsqrt(variance1 + eps) * weight1
     tl.store(output1_ptr + output1_offsets, output1, mask=mask1)
+    if QUANT1:
+        # The token-group quantizer's reciprocal form on the stored (rounded)
+        # rows: one FP32 scale per 128 columns, same operations and order.
+        GROUPS1: tl.constexpr = BLOCK1 // 128
+        rounded = output1.to(output1_ptr.dtype.element_ty).to(tl.float32)
+        groups = tl.reshape(rounded, (GROUPS1, 128))
+        scale = tl.maximum(tl.max(tl.abs(groups), axis=1), fp8_eps) / fp8_max
+        inverse_scale = 1.0 / scale
+        codes = tl.clamp(groups * inverse_scale[:, None], fp8_min, fp8_max)
+        group = tl.arange(0, GROUPS1)
+        cols = group[:, None] * 128 + tl.arange(0, 128)[None, :]
+        # Row offsets in int64: rows follow the batch.
+        tl.store(
+            codes1_ptr + row.to(tl.int64) * stride_codes1 + cols,
+            codes.to(codes1_ptr.dtype.element_ty),
+            mask=cols < n_cols1,
+        )
+        tl.store(
+            scales1_ptr + row.to(tl.int64) * stride_scales1 + group,
+            scale,
+            mask=group * 128 < n_cols1,
+        )
 
     offsets2 = tl.arange(0, BLOCK2)
     mask2 = offsets2 < n_cols2
@@ -591,13 +600,16 @@ def gated_residual_combine_norm(
     if block > 65536:
         raise ValueError("group_size is too large for the Triton reduction")
     rows = residual.numel() // width
+    platform = current_platform()
     groups_first = (
         4096 <= rows <= 65535
         and groups == 4
         and group_size == 2560
         and residual.dtype in (torch.bfloat16, torch.float16)
-        and current_platform().is_nvidia
-        and current_platform().arch_version == ArchVersion(10, 7)
+        and (
+            (platform.is_nvidia and platform.arch_version == ArchVersion(10, 7))
+            or (platform.is_amd and platform.arch_version == ArchVersion(9, 5))
+        )
     )
     # Reuse each row's block output without exceeding CUDA's grid-y limit.
     grid = (groups, rows) if groups_first else (rows, groups)
@@ -721,6 +733,182 @@ def grouped_rmsnorm(
 
 
 @triton.jit
+def _nextn_input_rmsnorm_row(
+    x,
+    weight_ptr,
+    out_row_ptr,
+    offsets,
+    mask,
+    out_offset,
+    width,
+    hidden_size: tl.constexpr,
+    eps: tl.constexpr,
+):
+    """RMSNorm one FP32 row in ``_rmsnorm_kernel``'s order and store the
+    columns that land in ``[0, width)`` after shifting by ``out_offset``."""
+    variance = tl.sum(x * x, axis=0) / hidden_size
+    x *= tl.rsqrt(variance + eps)
+    weight = tl.load(weight_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    columns = offsets + out_offset
+    tl.store(
+        out_row_ptr + columns,
+        x * weight,
+        mask=mask & (columns >= 0) & (columns < width),
+    )
+
+
+@triton.jit
+def _nextn_input_rmsnorm_kernel(
+    embed_ptr,
+    embed_row_stride,
+    vocab_rows,
+    ids_ptr,
+    positions_ptr,
+    hidden_ptr,
+    hidden_row_stride,
+    enorm_weight_ptr,
+    hnorm_weight_ptr,
+    out_ptr,
+    out_row_stride,
+    column_start,
+    width,
+    hidden_size: tl.constexpr,
+    eps: tl.constexpr,
+    BLOCK: tl.constexpr,
+    HAS_POSITIONS: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    offsets = tl.arange(0, BLOCK)
+    mask = offsets < hidden_size
+    out_row_ptr = out_ptr + row * out_row_stride
+    # Columns [0, hidden_size) of the concatenation: the embedding's norm.
+    if column_start < hidden_size:
+        # Graph-capture warmup may feed out-of-range ids; clamp as the
+        # unsharded embedding lookup does.
+        token = tl.load(ids_ptr + row).to(tl.int64)
+        token = tl.minimum(tl.maximum(token, 0), vocab_rows - 1)
+        x = tl.load(
+            embed_ptr + token * embed_row_stride + offsets, mask=mask, other=0.0
+        ).to(tl.float32)
+        if HAS_POSITIONS:
+            x = tl.where(tl.load(positions_ptr + row) == 0, 0.0, x)
+        _nextn_input_rmsnorm_row(
+            x,
+            enorm_weight_ptr,
+            out_row_ptr,
+            offsets,
+            mask,
+            -column_start,
+            width,
+            hidden_size,
+            eps,
+        )
+    # Columns [hidden_size, 2 * hidden_size): the hidden state's norm.
+    if column_start + width > hidden_size:
+        h = tl.load(
+            hidden_ptr + row * hidden_row_stride + offsets, mask=mask, other=0.0
+        ).to(tl.float32)
+        _nextn_input_rmsnorm_row(
+            h,
+            hnorm_weight_ptr,
+            out_row_ptr,
+            offsets,
+            mask,
+            hidden_size - column_start,
+            width,
+            hidden_size,
+            eps,
+        )
+
+
+def nextn_input_rmsnorm(
+    embed_weight: torch.Tensor,
+    input_ids: torch.Tensor,
+    positions: torch.Tensor | None,
+    hidden_states: torch.Tensor,
+    enorm_weight: torch.Tensor,
+    hnorm_weight: torch.Tensor,
+    eps: float,
+    *,
+    column_start: int,
+    width: int,
+) -> torch.Tensor:
+    """A column window of a NextN (MTP) layer's ``eh_proj`` input.
+
+    Row ``t`` of the full input is ``[enorm(e_t) | hnorm(hidden_t)]`` with
+    ``e_t = embed_weight[input_ids[t]]``, zeroed where ``positions[t] == 0``
+    when ``positions`` is given. Each norm runs in ``_rmsnorm_kernel``'s
+    arithmetic (FP32 mean of squares, ``rsqrt(mean + eps)``, the weight
+    multiply, one rounding to the output dtype), so the columns equal what
+    the two ``rmsnorm`` calls and their concatenation produce. One launch
+    replaces the embedding gather, the mask, both norms and the
+    concatenation, and computes only the norms whose columns it stores.
+
+    Args:
+        embed_weight: The whole ``[vocab, hidden]`` embedding table, unit
+            column stride.
+        input_ids: ``[rows]`` integer token ids.
+        positions: ``[rows]`` integer positions, or None for no mask.
+        hidden_states: ``[rows, hidden]`` target hidden states, unit column
+            stride.
+        enorm_weight: ``[hidden]`` embedding norm weight.
+        hnorm_weight: ``[hidden]`` hidden-state norm weight.
+        eps: Epsilon of both norms.
+        column_start: First column of the window, in ``[0, 2 * hidden)``.
+        width: Window width; ``column_start + width <= 2 * hidden``.
+
+    Returns:
+        ``[rows, width]`` contiguous tensor in ``hidden_states``' dtype.
+    """
+    rows, hidden_size = hidden_states.shape
+    if embed_weight.dim() != 2 or embed_weight.shape[1] != hidden_size:
+        raise ValueError(
+            f"embed_weight must be [vocab, {hidden_size}], got "
+            f"{tuple(embed_weight.shape)}"
+        )
+    if embed_weight.stride(1) != 1 or hidden_states.stride(1) != 1:
+        raise ValueError("embed_weight and hidden_states need unit column stride")
+    if input_ids.shape != (rows,) or (
+        positions is not None and positions.shape != (rows,)
+    ):
+        raise ValueError(f"input_ids and positions must be [{rows}]")
+    if enorm_weight.shape != (hidden_size,) or hnorm_weight.shape != (hidden_size,):
+        raise ValueError(f"the norm weights must be [{hidden_size}]")
+    if not (
+        0 <= column_start and 0 < width and column_start + width <= 2 * hidden_size
+    ):
+        raise ValueError(
+            f"window [{column_start}, {column_start + width}) is outside "
+            f"[0, {2 * hidden_size})"
+        )
+    out = torch.empty(
+        (rows, width), dtype=hidden_states.dtype, device=hidden_states.device
+    )
+    if rows == 0:
+        return out
+    _nextn_input_rmsnorm_kernel[(rows,)](
+        embed_weight,
+        embed_weight.stride(0),
+        embed_weight.shape[0],
+        input_ids.contiguous(),
+        positions.contiguous() if positions is not None else input_ids,
+        hidden_states,
+        hidden_states.stride(0),
+        enorm_weight.contiguous(),
+        hnorm_weight.contiguous(),
+        out,
+        out.stride(0),
+        column_start,
+        width,
+        hidden_size=hidden_size,
+        eps=eps,
+        BLOCK=triton.next_power_of_2(hidden_size),
+        HAS_POSITIONS=positions is not None,
+    )
+    return out
+
+
+@triton.jit
 def _ssmax_scale_f32(position):
     """apply_ssmax_root10's FP32 scale for one position (offset 1, denominator 2048,
     exponent 0.1): exp(0.1 * log1p((p + 1) * 2^-11)) with the CUDA math library
@@ -730,7 +918,7 @@ def _ssmax_scale_f32(position):
     return libdevice.exp(0.1 * libdevice.log1p(ratio))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_tokens"])
 def _fused_qk_rmsnorm_kernel(
     q_in_ptr,
     k_in_ptr,
@@ -739,6 +927,7 @@ def _fused_qk_rmsnorm_kernel(
     q_weight_ptr,
     k_weight_ptr,
     positions_ptr,
+    n_tokens,
     q_in_token_stride,
     k_in_token_stride,
     q_out_token_stride,
@@ -749,6 +938,8 @@ def _fused_qk_rmsnorm_kernel(
     eps: tl.constexpr,
     WEIGHT_OFFSET: tl.constexpr,
     BLOCK: tl.constexpr,
+    HEAD_BLOCK: tl.constexpr,
+    TOKEN_BLOCK: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
     ROUND_AFTER_AFFINE: tl.constexpr = False,
     SSMAX_INKERNEL: tl.constexpr = False,
@@ -767,41 +958,25 @@ def _fused_qk_rmsnorm_kernel(
     g_out_token_stride=0,
     DEQUANT: tl.constexpr = False,
 ):
-    # 2D grid: (token, head). Heads in [0, num_q_heads) handle q rows;
-    # heads in [num_q_heads, num_q_heads + num_kv_heads) handle k rows.
-    # Inputs may be non-contiguous along the leading axis (e.g. views from a
-    # qkv split) — we use the explicit token strides to compute addresses.
-    # DEQUANT: q and k are an unscaled FP8 GEMM's output; each program first
-    # applies the token and channel scales to its head (the scaled GEMM's
-    # 16-bit output), and also writes the dequantized output gate head of the
-    # same index (q programs) or V head (k programs).
-    token = tl.program_id(0).to(tl.int64)
-    head = tl.program_id(1)
+    """Per-head RMSNorm of Q and K; one program per TOKEN_BLOCK tokens and
+    HEAD_BLOCK heads (Q heads, then K heads), four warps per head.
+
+    Inputs may be strided along the token axis (views of a QKV split).
+    DEQUANT: q and k are an unscaled FP8 GEMM's output, dequantized first (the
+    scaled GEMM's 16-bit output); Q rows also write the dequantized output
+    gate head of their index, K rows the V head of theirs."""
+    head = (tl.program_id(1) * HEAD_BLOCK + tl.arange(0, HEAD_BLOCK))[:, None]
     is_k = head >= num_q_heads
     local_head = tl.where(is_k, head - num_q_heads, head)
-
-    offsets = tl.arange(0, BLOCK)
-    mask = offsets < head_dim
-
-    if is_k:
-        in_addrs = (
-            k_in_ptr + token * k_in_token_stride + local_head * head_dim + offsets
-        )
-        out_addrs = (
-            k_out_ptr + token * k_out_token_stride + local_head * head_dim + offsets
-        )
-        w_addrs = k_weight_ptr + offsets
-    else:
-        in_addrs = (
-            q_in_ptr + token * q_in_token_stride + local_head * head_dim + offsets
-        )
-        out_addrs = (
-            q_out_ptr + token * q_out_token_stride + local_head * head_dim + offsets
-        )
-        w_addrs = q_weight_ptr + offsets
+    offs = tl.arange(0, BLOCK)[None, :]
+    dim_mask = offs < head_dim
+    head_mask = (head < num_q_heads + num_kv_heads) & dim_mask
+    offsets = local_head * head_dim + offs
 
     # Weights are parameters nothing in the decode graph writes; safe to load before the PDL wait.
-    w = tl.load(w_addrs, mask=mask, other=0.0).to(tl.float32)
+    q_w = tl.load(q_weight_ptr + offs, mask=dim_mask, other=0.0).to(tl.float32)
+    k_w = tl.load(k_weight_ptr + offs, mask=dim_mask, other=0.0).to(tl.float32)
+    w = tl.where(is_k, k_w, q_w)
     # Adding +0.0 would turn a -0.0 weight into +0.0.
     if WEIGHT_OFFSET != 0.0:
         w = w + WEIGHT_OFFSET
@@ -810,42 +985,63 @@ def _fused_qk_rmsnorm_kernel(
         # Wait for the producer's stores before the first dependent load.
         tl.extra.cuda.gdc_wait()
 
-    raw = tl.load(in_addrs, mask=mask, other=0.0)
-    if DEQUANT:
-        token_scale = tl.load(token_scale_ptr + token)
-        head_cols = local_head * head_dim + offsets
-        if is_k:
-            scale = tl.load(k_scale_ptr + head_cols, mask=mask, other=0.0)
-            pass_in = v_in_ptr + token * v_in_token_stride + head_cols
-            pass_scale = tl.load(v_scale_ptr + head_cols, mask=mask, other=0.0)
-            pass_out = v_out_ptr + token * v_out_token_stride + head_cols
-        else:
-            scale = tl.load(q_scale_ptr + head_cols, mask=mask, other=0.0)
-            pass_in = g_in_ptr + token * g_in_token_stride + head_cols
-            pass_scale = tl.load(g_scale_ptr + head_cols, mask=mask, other=0.0)
-            pass_out = g_out_ptr + token * g_out_token_stride + head_cols
-        passed = fp8_dequantize_unscaled(
-            tl.load(pass_in, mask=mask, other=0.0), token_scale, pass_scale
+    for t in tl.static_range(TOKEN_BLOCK):
+        token = tl.program_id(0).to(tl.int64) * TOKEN_BLOCK + t
+        live = token < n_tokens
+        mask = head_mask & live
+        src = tl.where(
+            is_k,
+            k_in_ptr + token * k_in_token_stride,
+            q_in_ptr + token * q_in_token_stride,
         )
-        tl.store(pass_out, passed, mask=mask)
-        x = fp8_dequantize_unscaled(raw, token_scale, scale)
-    else:
-        x = raw.to(tl.float32)
-    var = tl.sum(x * x, axis=0) / head_dim
-    x = x * tl.rsqrt(var + eps)
-    output = x * w
-    if ROUND_AFTER_AFFINE:
-        # Beam's order: BeamRMSNorm stores bf16(x * inv_rms * w); the SSMax scale
-        # multiplies that stored value.
-        output = output.to(tl.bfloat16).to(tl.float32)
-    if SSMAX_INKERNEL:
-        # apply_ssmax_root10(q, positions, 1, 2048.0): FP32 scale from the token's
-        # position with the CUDA math library (libdevice log1p / exp), then
-        # bf16(fp32(q) * scale) once; IEEE .rn multiply, no FTZ. K rows are unchanged.
-        position = tl.load(positions_ptr + token)
-        scale = _ssmax_scale_f32(position)
-        output = tl.where(is_k, output, _mul_rn_f32(output, scale))
-    tl.store(out_addrs, output, mask=mask)
+        raw = tl.load(src + offsets, mask=mask, other=0.0)
+        if DEQUANT:
+            token_scale = tl.load(token_scale_ptr + token, mask=live, other=0.0)
+            scale = tl.load(
+                tl.where(is_k, k_scale_ptr, q_scale_ptr) + offsets,
+                mask=mask,
+                other=0.0,
+            )
+            pass_in = tl.where(
+                is_k,
+                v_in_ptr + token * v_in_token_stride,
+                g_in_ptr + token * g_in_token_stride,
+            )
+            pass_out = tl.where(
+                is_k,
+                v_out_ptr + token * v_out_token_stride,
+                g_out_ptr + token * g_out_token_stride,
+            )
+            _store_dequantized(
+                pass_in + offsets,
+                tl.where(is_k, v_scale_ptr, g_scale_ptr) + offsets,
+                pass_out + offsets,
+                token_scale,
+                mask,
+            )
+            x = fp8_dequantize_unscaled(raw, token_scale, scale)
+        else:
+            x = raw.to(tl.float32)
+        var = tl.sum(x * x, axis=1) / head_dim
+        x = x * tl.rsqrt(var + eps)[:, None]
+        output = x * w
+        if ROUND_AFTER_AFFINE:
+            # Beam's order: BeamRMSNorm stores bf16(x * inv_rms * w); the SSMax scale
+            # multiplies that stored value.
+            output = output.to(tl.bfloat16).to(tl.float32)
+        if SSMAX_INKERNEL:
+            # apply_ssmax_root10(q, positions, 1, 2048.0): FP32 scale from the token's
+            # position with the CUDA math library (libdevice log1p / exp), then
+            # bf16(fp32(q) * scale) once; IEEE .rn multiply, no FTZ. K rows are unchanged.
+            position = tl.load(positions_ptr + token, mask=live, other=0)
+            scale = _ssmax_scale_f32(position)
+            output = tl.where(is_k, output, mul_rn_f32(output, scale))
+        dst = tl.where(
+            is_k,
+            k_out_ptr + token * k_out_token_stride,
+            q_out_ptr + token * q_out_token_stride,
+        )
+        tl.store(dst + offsets, output, mask=mask)
     if ENABLE_PDL:
         # All stores issued; let the dependent kernel begin its prologue.
         tl.extra.cuda.gdc_launch_dependents()
@@ -1026,7 +1222,14 @@ def qk_rmsnorm(
     kwargs = _dequant_launch_kwargs(dequant, q, k, n_tokens)
     if current_platform().is_nvidia:
         kwargs["launch_pdl"] = enable_pdl
-    _fused_qk_rmsnorm_kernel[(n_tokens, num_q_heads + num_kv_heads)](
+    # Two heads, and four tokens at prefill sizes, per program: fewer programs launch faster.
+    head_block = min(2, triton.next_power_of_2(num_q_heads + num_kv_heads))
+    token_block = 4 if n_tokens >= 512 else 1
+    grid = (
+        triton.cdiv(n_tokens, token_block),
+        triton.cdiv(num_q_heads + num_kv_heads, head_block),
+    )
+    _fused_qk_rmsnorm_kernel[grid](
         q,
         k,
         q_out,
@@ -1034,6 +1237,7 @@ def qk_rmsnorm(
         q_weight,
         k_weight,
         ssmax_positions,
+        n_tokens,
         q_in_stride,
         k_in_stride,
         q_out.stride(0),
@@ -1044,9 +1248,13 @@ def qk_rmsnorm(
         eps,
         WEIGHT_OFFSET=weight_offset,
         BLOCK=block,
+        HEAD_BLOCK=head_block,
+        TOKEN_BLOCK=token_block,
         ENABLE_PDL=enable_pdl,
         ROUND_AFTER_AFFINE=ssmax,
         SSMAX_INKERNEL=ssmax,
+        # Four warps per head keep each head's reduction order.
+        num_warps=4 * head_block,
         **kwargs,
     )
     return q_out, k_out
@@ -1061,7 +1269,18 @@ def rmsnorm_fused_parallel(
     output2: torch.Tensor,
     eps: float,
     enable_pdl: bool = False,
+    *,
+    group_fp8_out1: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
+    """RMSNorm two row sets in one launch.
+
+    Args:
+        group_fp8_out1: Optional E4M3 codes ``[rows, n_cols1]`` and FP32
+            scales ``[rows, n_cols1 / 128]`` (both unit inner stride) to also
+            write ``output1`` quantized per 128-column group, bit for bit as
+            ``quantize_fp8(output1, granularity="token_group",
+            group_size=128)``'s reciprocal form does.
+    """
     del enable_pdl
     if input1.shape[0] == 0:
         return
@@ -1097,6 +1316,27 @@ def rmsnorm_fused_parallel(
     n_cols2 = input2.shape[-1]
     block1 = triton.next_power_of_2(n_cols1)
     block2 = triton.next_power_of_2(n_cols2)
+    if group_fp8_out1 is None:
+        # Never written: the launch compiles without the quantization.
+        codes1, scales1 = output1, output1
+    else:
+        codes1, scales1 = group_fp8_out1
+        if (
+            n_cols1 % 128
+            or codes1.dtype != torch.float8_e4m3fn
+            or tuple(codes1.shape) != tuple(input1.shape)
+            or scales1.dtype != torch.float32
+            or tuple(scales1.shape) != (input1.shape[0], n_cols1 // 128)
+            or codes1.stride(-1) != 1
+            or scales1.stride(-1) != 1
+        ):
+            raise ValueError(
+                "group_fp8_out1 must be E4M3 [rows, n_cols1] codes and FP32 "
+                "[rows, n_cols1 / 128] scales with unit inner stride, n_cols1 a "
+                f"multiple of 128; got {codes1.dtype} {tuple(codes1.shape)} and "
+                f"{scales1.dtype} {tuple(scales1.shape)}"
+            )
+    fp8_max = torch.finfo(torch.float8_e4m3fn).max
     _rmsnorm_fused_parallel_kernel[(input1.shape[0],)](
         input1,
         weight1,
@@ -1111,20 +1351,16 @@ def rmsnorm_fused_parallel(
         input2.stride(0),
         output2.stride(0),
         eps,
+        codes1,
+        scales1,
+        codes1.stride(0),
+        scales1.stride(0),
+        1e-10,
+        -fp8_max,
+        fp8_max,
         BLOCK1=block1,
         BLOCK2=block2,
-    )
-
-
-@triton.jit
-def _rcp_approx_ftz(x):
-    return tl.inline_asm_elementwise(
-        "rcp.approx.ftz.f32 $0, $1;",
-        "=f,f",
-        [x],
-        dtype=tl.float32,
-        is_pure=True,
-        pack=1,
+        QUANT1=group_fp8_out1 is not None,
     )
 
 
@@ -1175,7 +1411,7 @@ def _store_nvfp4(
     # A block whose E4M3 scale rounds to zero encodes zero values.
     out_scale = tl.where(
         sf.to(tl.float32) != 0,
-        _rcp_approx_ftz(_mul_ftz(sf.to(tl.float32), rcp_sf_scale)),
+        rcp_approx_ftz_f32(_mul_ftz(sf.to(tl.float32), rcp_sf_scale)),
         0.0,
     )
     scaled = _mul_ftz(blocks.to(tl.float32), out_scale[:, None])
@@ -1250,10 +1486,10 @@ def _add_rmsnorm_kernel(
         inv_scale = 1.0 / tl.load(fp8_scale_ptr).to(tl.float32)
     if HAS_FP4:
         sf_scale = tl.load(fp4_scale_ptr).to(tl.float32)
-        rcp_sf_scale = _rcp_approx_ftz(
+        rcp_sf_scale = rcp_approx_ftz_f32(
             tl.full([BLOCK // 16], 0.0, tl.float32) + sf_scale
         )
-        rcp6 = _rcp_approx_ftz(tl.full([BLOCK // 16], 6.0, tl.float32))
+        rcp6 = rcp_approx_ftz_f32(tl.full([BLOCK // 16], 6.0, tl.float32))
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
     # Every row load before the in-place residual store, which loads cannot move past.
@@ -1484,8 +1720,26 @@ def triton_gemma_rmsnorm(
     return x_rows.view(x.shape), residual_rows.view(residual.shape)
 
 
-# Rows each gated RMSNorm program normalizes when one warp covers a row.
-GATED_RMSNORM_ROWS_PER_PROGRAM = 4
+# Rows each gated RMSNorm row block normalizes when one warp covers a row.
+GATED_RMSNORM_ROWS_PER_ROW_BLOCK = 8
+# Loop over row blocks only while the looped grid keeps this many programs per SM.
+GATED_RMSNORM_LOOP_MIN_PROGRAMS_PER_SM = 3
+
+
+@functools.cache
+def _sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def _gated_rmsnorm_row_blocks(
+    rows: int, block_m: int, ngroups: int, device: torch.device
+) -> int:
+    """Row blocks per program: loop when the looped grid still fills the GPU."""
+    looped = triton.cdiv(rows, block_m * GATED_RMSNORM_ROW_BLOCKS) * ngroups
+    floor = GATED_RMSNORM_LOOP_MIN_PROGRAMS_PER_SM * _sm_count(device.index)
+    if block_m > 1 and looped >= floor:
+        return GATED_RMSNORM_ROW_BLOCKS
+    return 1
 
 
 @register_kernel(
@@ -1538,8 +1792,9 @@ def triton_gated_rmsnorm(
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
     # heuristics for number of warps
     num_warps = min(max(BLOCK_N // 256, 1), 8)
-    block_m = GATED_RMSNORM_ROWS_PER_PROGRAM if num_warps == 1 else 1
-    grid = (triton.cdiv(M, block_m), ngroups)
+    block_m = GATED_RMSNORM_ROWS_PER_ROW_BLOCK if num_warps == 1 else 1
+    row_blocks = _gated_rmsnorm_row_blocks(M, block_m, ngroups, x.device)
+    grid = (triton.cdiv(M, block_m * row_blocks), ngroups)
     with torch.cuda.device(x.device.index):
         # Pass the heuristic explicitly so startup can retain and load each
         # compiled binary; the heuristic wrapper discards that return value.
@@ -1557,6 +1812,7 @@ def triton_gated_rmsnorm(
             eps,
             BLOCK_M=block_m,
             BLOCK_N=BLOCK_N,
+            ROW_BLOCKS=row_blocks,
             HAS_Z=z is not None,
             NORM_BEFORE_GATE=norm_before_gate,
             SIGMOID_GATE=sigmoid_gate,
@@ -1571,7 +1827,7 @@ def triton_gated_rmsnorm(
 
 
 @triton.jit
-def _dequantize_head_half(in_ptrs, scale_ptrs, out_ptrs, token_scale, mask):
+def _store_dequantized(in_ptrs, scale_ptrs, out_ptrs, token_scale, mask):
     """Store the dequantized (``fp8_dequantize_unscaled``) values of an unscaled
     FP8 GEMM output range."""
     raw = tl.load(in_ptrs, mask=mask, other=0.0)
@@ -1672,7 +1928,7 @@ def _fused_qk_rmsnorm_rope_kernel(
                 g_out_ptr + token * g_out_token_stride,
             )
             for half in tl.static_range(2):
-                _dequantize_head_half(
+                _store_dequantized(
                     pass_in + offsets + half * half_dim,
                     pass_scale + offsets + half * half_dim,
                     pass_out + offsets + half * half_dim,
@@ -1818,7 +2074,7 @@ def fused_qk_rmsnorm_rope(
 
 
 __all__ = [
-    "GATED_RMSNORM_ROWS_PER_PROGRAM",
+    "GATED_RMSNORM_ROWS_PER_ROW_BLOCK",
     "UnscaledFP8QKVGate",
     "add_rmsnorm",
     "fused_qk_rmsnorm_rope",

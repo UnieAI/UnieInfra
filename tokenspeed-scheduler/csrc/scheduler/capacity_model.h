@@ -30,7 +30,7 @@ namespace tokenspeed {
 
 // The per-request cache working-set model: the decode reservation, the
 // overlap-protected step, the next verify window a speculative decode's draft
-// steps write, a State group's two slots, a sliding group's
+// steps write, a State group's live slot, a sliding group's
 // lookback and resident window. Two callers must
 // agree on it -- the Python recipes size a pool from it before any pool
 // exists, and the Scheduler bounds a single request against the pool they
@@ -79,7 +79,7 @@ private:
         // Prefix-match policy, the same one the coordinator's matcher answers.
         bool prefix_closed{};
         // The most blocks a sliding window needs behind a boundary
-        // (CacheCoordinator::SlidingWindowBlocks over every alignment); 0 for
+        // (CacheStore::SlidingWindowBlocks over every alignment); 0 for
         // other groups.
         std::int64_t lookback_pages{};
     };

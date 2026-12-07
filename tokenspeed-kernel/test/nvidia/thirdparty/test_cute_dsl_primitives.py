@@ -156,10 +156,8 @@ def _gather_launch(
 @pytest.mark.parametrize("offset", [0, 64])
 @pytest.mark.parametrize("hint", [0x12F0000000000000, 0x14F0000000000000])
 def test_gather_rows_offsets_and_cache_policy(use_msa, offset, hint):
-    # The gather4 instruction takes ``.cta_group::1``, which ptxas accepts for
-    # SM100, SM103 and SM107 only (SM120 rejects it).
-    if torch.cuda.get_device_capability()[0] != 10:
-        pytest.skip("TMA gather4 requires SM100, SM103 or SM107")
+    if torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("TMA gather4 requires SM100 or later")
     source = (
         torch.arange(32 * 64, dtype=torch.float32, device="cuda")
         .reshape(32, 64)

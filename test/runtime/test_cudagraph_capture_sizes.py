@@ -33,6 +33,7 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 import pytest  # noqa: E402
+from tokenspeed_kernel.platform import current_platform  # noqa: E402
 
 from tokenspeed.runtime.execution.forward_step import (  # noqa: E402
     get_batch_sizes_to_capture,
@@ -41,6 +42,13 @@ from tokenspeed.runtime.execution.model_executor import (  # noqa: E402
     ModelExecutorConfig,
 )
 from tokenspeed.runtime.utils.common import get_nvgpu_memory_capacity  # noqa: E402
+
+
+def _gpu_memory_mib() -> int:
+    # nvidia-smi only exists on NVIDIA hosts.
+    return (get_nvgpu_memory_capacity() or 0) if current_platform().is_nvidia else 0
+
+
 from tokenspeed.runtime.utils.server_args import ServerArgs  # noqa: E402
 
 
@@ -72,14 +80,18 @@ def _config(
         model_is_mrope=False,
         autotune_cache_key=None,
         prefill_only=False,
+        full_vocab_top_k=0,
+        full_vocab_top_k_solution=None,
         input_logprob_chunk_tokens=1024,
         decode_only_attention=False,
         prefill_graph_capture_batch_sizes=None,
         enable_speculative_sampling=False,
+        enable_dp_local_cuda_graph=False,
         query_shard_size=1,
         query_shard_rank=0,
         prefill_graph_max_tokens=256,
         enable_memory_saver=False,
+        acl_graph_memory_policy="discard",
     )
 
 
@@ -150,7 +162,7 @@ def _server_args(**kwargs) -> ServerArgs:
 
 @pytest.mark.parametrize("max_num_seqs", [64, 160, 512])
 def test_server_args_capture_size_follows_max_num_seqs(max_num_seqs) -> None:
-    if (get_nvgpu_memory_capacity() or 0) < 25_000:
+    if _gpu_memory_mib() < 25_000:
         pytest.skip("small GPUs clamp the capture size by memory")
     assert _server_args(max_num_seqs=max_num_seqs).max_cudagraph_capture_size == (
         max_num_seqs
@@ -163,7 +175,7 @@ def test_server_args_keep_an_explicit_capture_size() -> None:
 
 
 def test_server_args_without_the_memory_reserve_keep_the_old_default() -> None:
-    if (get_nvgpu_memory_capacity() or 0) < 25_000:
+    if _gpu_memory_mib() < 25_000:
         pytest.skip("small GPUs clamp the capture size by memory")
     args = _server_args(max_num_seqs=512, disable_cudagraph_memory_reserve=True)
     assert args.max_cudagraph_capture_size == 160

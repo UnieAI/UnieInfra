@@ -97,6 +97,7 @@ def _make_config() -> SamplingBackendConfig:
         max_req_pool_size=POOL,
         vocab_size=VOCAB,
         device="cuda",
+        enable_packed_verify=False,
     )
 
 
@@ -569,6 +570,7 @@ class TestTritonRouteSelection:
                 max_req_pool_size=POOL + bs,
                 vocab_size=vocab,
                 device="cuda",
+                enable_packed_verify=False,
             )
         )
         backend.prepare_step(
@@ -656,6 +658,7 @@ class TestTritonRouteSelection:
                 max_req_pool_size=POOL + bs,
                 vocab_size=vocab,
                 device="cuda",
+                enable_packed_verify=False,
             )
         )
         backend.prepare_step(
@@ -852,6 +855,7 @@ class TestCudaGraphSamplingVariants:
 
         backend = FakeSamplingBackend()
         wrapper = object.__new__(ForwardStepRunner)
+        wrapper.dp_local_graph = False
         wrapper.drafter = None
         wrapper._decode_query_tokens = None
         wrapper.sampling_backend = backend

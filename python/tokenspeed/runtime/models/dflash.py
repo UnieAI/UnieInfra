@@ -21,20 +21,28 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.ops.embedding import apply_k_rope as _apply_k_rope
+from tokenspeed_kernel.ops.gemm import mm as kernel_mm
+from tokenspeed_kernel.ops.gemm import plan_dense_gemm
+from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.selection import KernelPlan
 from torch import nn
 
-from tokenspeed.runtime.configs.model_config import (
-    configure_mha_attention,
-    configure_mla_attention,
+from tokenspeed.runtime.configs.dflash_profile import (
+    _is_dflash_mla_config,
+    dflash_model_profile,
 )
 from tokenspeed.runtime.configs.model_profile import ModelProfile
-from tokenspeed.runtime.distributed.comm_ops import all_gather, all_reduce
-from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.distributed.comm_backend.registry import get_global_backend
+from tokenspeed.runtime.distributed.comm_ops import (
+    all_gather,
+    prepare_all_reduce_fusion,
+)
+from tokenspeed.runtime.distributed.mapping import Mapping, MappingBase
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
 from tokenspeed.runtime.layers.layernorm import RMSNorm
@@ -50,13 +58,50 @@ from tokenspeed.runtime.layers.paged_attention import (
     hf_sliding_window_to_window_left,
 )
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
-from tokenspeed.runtime.layers.rotary_embedding import get_rope
+from tokenspeed.runtime.layers.rotary_embedding import (
+    Phi3LongRoPEScaledRotaryEmbedding,
+    RotaryEmbedding,
+    deepseek_yarn_native_positions,
+    get_rope,
+)
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
+from tokenspeed.runtime.models.kimi_k3_comm import draft_all_reduce
 from tokenspeed.runtime.models.target_capture import TargetCaptureConfigurator
 from tokenspeed.runtime.models.utils import validate_attention_partition
 from tokenspeed.runtime.utils import add_prefix
+from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
 from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.server_args import spec_rope_positions
 from tokenspeed.runtime.utils.spec_block_geometry import read_checkpoint_block_size
+
+if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.communication._iris.residual_rmsnorm import (
+        LamportResidualRMSNorm,
+    )
+
+# Most rows one fused reduce + norm serves (16 requests of 8 block rows), the
+# most the row-owned kernel keeps resident; larger draft forwards keep the
+# unfused reduction.
+_FUSED_REDUCE_NORM_MAX_ROWS = 128
+
+
+def _draft_rope_cache_positions(
+    rope_scaling: dict[str, Any] | None, target_context_len: int | None = None
+) -> int | None:
+    context = (
+        target_context_len
+        if target_context_len is not None
+        else global_server_args_dict.get("max_model_len")
+    )
+    verify_width = global_server_args_dict.get("speculative_num_draft_tokens")
+    if context is None or context <= 0 or verify_width is None or verify_width <= 0:
+        return None
+    native_rows = deepseek_yarn_native_positions(rope_scaling)
+    if native_rows is None or native_rows < context:
+        return None
+    # Raw draft positions can extend past the last admitted token.
+    positions = spec_rope_positions(context, verify_width)
+    return positions if positions != native_rows else None
 
 
 class DFlashAttention(nn.Module):
@@ -103,6 +148,19 @@ class DFlashAttention(nn.Module):
             tp_size=self.mapping.attn.tp_size,
             tp_group=self.mapping.attn.tp_group,
         )
+        # The context K|V write slices qkv_proj, which the layer's own plan does
+        # not cover: plan it at construction when the draft is batch-invariant
+        # (no post-load hook, which would make the draft refuse an in-place reload).
+        self.kv_proj_plan: KernelPlan | None = None
+        if global_server_args_dict["enable_draft_forward_batch_invariant"]:
+            self.kv_proj_plan = plan_dense_gemm(
+                mode="mm",
+                input_size=self.hidden_size,
+                output_size=2 * self.kv_size,
+                dtype=self.qkv_proj.weight.dtype,
+                batch_size=None,
+                batch_invariant=True,
+            )
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
             self.hidden_size,
@@ -130,6 +188,9 @@ class DFlashAttention(nn.Module):
             max_position=int(getattr(config, "max_position_embeddings", 32768)),
             base=rope_theta,
             rope_scaling=rope_scaling,
+            cache_position_count=_draft_rope_cache_positions(
+                rope_scaling, getattr(config, "dflash_target_context_len", None)
+            ),
         )
 
         sliding_window_size = _get_dflash_layer_sliding_window(config, layer_id)
@@ -170,7 +231,10 @@ class DFlashAttention(nn.Module):
             kv_slice = slice(self.q_size, self.q_size + 2 * self.kv_size)
             weight = qkv_proj.weight[kv_slice]
             bias = qkv_proj.bias[kv_slice] if qkv_proj.bias is not None else None
-            kv = F.linear(hidden_states, weight, bias)
+            if self.kv_proj_plan is not None:
+                kv = kernel_mm(hidden_states, weight, bias=bias, plan=self.kv_proj_plan)
+            else:
+                kv = F.linear(hidden_states, weight, bias)
             k, v = kv.split([self.kv_size, self.kv_size], dim=-1)
             return k, v
         qkv, _ = qkv_proj(hidden_states)
@@ -189,6 +253,68 @@ class DFlashAttention(nn.Module):
             self.rotary_emb.cos_sin_cache,
             is_neox=self.rotary_emb.is_neox_style,
         )
+
+
+def prepare_reduce_norm_fusion(mapping: Mapping, hidden_size: int) -> bool:
+    """Arm the fused all-reduce + norm of a draft's layer boundaries.
+
+    Collective: every rank arms the same groups in order, or declines alike,
+    before cache sizing and graph capture.
+
+    Args:
+        mapping: The draft's parallel layout.
+        hidden_size: Width of the rows the boundaries reduce.
+
+    Returns:
+        Whether both groups span several ranks and armed a workspace for
+        ``comm_fusion_max_num_tokens`` rows.
+    """
+    cap = int(global_server_args_dict["comm_fusion_max_num_tokens"])
+    groups = dict.fromkeys((mapping.dense.tp_group, mapping.attn.tp_group))
+    return cap > 0 and all(
+        len(group) > 1 and prepare_all_reduce_fusion(group, hidden_size, cap)
+        for group in groups
+    )
+
+
+def reduce_norm(
+    norm: RMSNorm,
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor,
+    ctx: ForwardContext,
+    group: MappingBase,
+    fused: LamportResidualRMSNorm | None,
+    allreduce_fusion: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reduce a row-parallel partial over ``group``, then add-norm it.
+
+    Only fusions prepared before graph capture run: ``fused``, the draft's
+    reduce + norm, for the rows it holds, else the fused all-reduce + norm
+    up to ``comm_fusion_max_num_tokens`` rows when ``allreduce_fusion``
+    armed its workspace. Other forwards reduce through the draft all-reduce
+    (the target's Lamport state when it covers the rows) and norm unfused.
+    """
+    if group.tp_size <= 1:
+        return norm(hidden_states, residual)
+    rows = hidden_states.shape[0]
+    if fused is not None and 0 < rows <= fused.max_rows and norm.weight_offset == 0:
+        from tokenspeed_kernel.ops.communication.iris import (
+            iris_lamport_residual_rmsnorm,
+        )
+
+        return iris_lamport_residual_rmsnorm(
+            fused, hidden_states, residual, norm.weight, norm.variance_epsilon
+        )
+    if (
+        allreduce_fusion
+        and ctx.input_num_tokens
+        <= global_server_args_dict["comm_fusion_max_num_tokens"]
+    ):
+        hidden_states, residual, *_ = norm.forward_with_allreduce_fusion(
+            group.tp_rank, group.tp_group, hidden_states, residual
+        )
+        return hidden_states, residual
+    return norm(draft_all_reduce(hidden_states, group.tp_group), residual)
 
 
 class DFlashDecoderLayer(nn.Module):
@@ -215,6 +341,9 @@ class DFlashDecoderLayer(nn.Module):
         self.self_attn = self.resolve_attn(add_prefix("self_attn", prefix))
         self.post_attention_layernorm = self.resolve_norm()
         self.mlp = self.resolve_mlp(add_prefix("mlp", prefix))
+        # The draft's prepared fusions, bound by the draft model.
+        self.fused_reduce_norm: LamportResidualRMSNorm | None = None
+        self.allreduce_fusion = False
 
     def resolve_norm(self) -> nn.Module:
         eps = float(getattr(self.config, "rms_norm_eps", 1e-6))
@@ -260,19 +389,15 @@ class DFlashDecoderLayer(nn.Module):
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
-        elif (
-            ctx.input_num_tokens > global_server_args_dict["comm_fusion_max_num_tokens"]
-        ):
-            hidden_states = all_reduce(hidden_states, self.mapping.dense.tp_group)
-            hidden_states, residual = self.input_layernorm(hidden_states, residual)
         else:
-            hidden_states, residual, *_ = (
-                self.input_layernorm.forward_with_allreduce_fusion(
-                    self.mapping.dense.tp_rank,
-                    self.mapping.dense.tp_group,
-                    hidden_states,
-                    residual,
-                )
+            hidden_states, residual = reduce_norm(
+                self.input_layernorm,
+                hidden_states,
+                residual,
+                ctx,
+                self.mapping.dense,
+                self.fused_reduce_norm,
+                self.allreduce_fusion,
             )
 
         hidden_states = self.self_attn(
@@ -281,36 +406,41 @@ class DFlashDecoderLayer(nn.Module):
             ctx=ctx,
         )
 
-        if ctx.input_num_tokens > global_server_args_dict["comm_fusion_max_num_tokens"]:
-            hidden_states = all_reduce(hidden_states, self.mapping.attn.tp_group)
-            hidden_states, residual = self.post_attention_layernorm(
-                hidden_states, residual
-            )
-        else:
-            hidden_states, residual, *_ = (
-                self.post_attention_layernorm.forward_with_allreduce_fusion(
-                    self.mapping.attn.tp_rank,
-                    self.mapping.attn.tp_group,
-                    hidden_states,
-                    residual,
-                )
-            )
+        hidden_states, residual = reduce_norm(
+            self.post_attention_layernorm,
+            hidden_states,
+            residual,
+            ctx,
+            self.mapping.attn,
+            self.fused_reduce_norm,
+            self.allreduce_fusion,
+        )
         hidden_states = self.mlp(hidden_states)
         return hidden_states, residual
 
 
-def _is_dflash_mla_config(hf_config) -> bool:
-    """Whether the checkpoint asks for the MLA parameterization.
-
-    Reads both ``dflash_config.attention_mode`` (DFlash2's spelling) and
-    ``attention_method``, so a profiled draft configures the attention it would
-    have been given without a profile.
-    """
-    dflash_config = getattr(hf_config, "dflash_config", None)
-    if isinstance(dflash_config, dict) and dflash_config.get("attention_mode"):
-        return str(dflash_config["attention_mode"]).lower() == "mla"
-    method = str(getattr(hf_config, "attention_method", "") or "").lower()
-    return method.replace("-", "_").endswith("mla")
+def _require_batch_invariant_draft(layer_cls, config, quant_config) -> None:
+    """Stop the launch when ``--enable-draft-forward-batch-invariant`` names a
+    draft it was not built and checked for: layers of the plain GQA draft layer
+    class (not DFlash2's or another family's), all with a sliding window, and
+    unquantized weights."""
+    layer_types = get_dflash_layer_types(config)
+    mla = _is_dflash_mla_config(config)
+    windowed = layer_types is not None and all(
+        layer_type == "sliding_attention" for layer_type in layer_types
+    )
+    if (
+        layer_cls is not DFlashDecoderLayer
+        or mla
+        or not windowed
+        or quant_config is not None
+    ):
+        raise ValueError(
+            "--enable-draft-forward-batch-invariant supports only a DFLASH GQA "
+            "draft with sliding-window layers and unquantized weights; got "
+            f"layer class {layer_cls.__name__}, mla={mla}, "
+            f"layer_types={layer_types}, quantized={quant_config is not None}"
+        )
 
 
 class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
@@ -318,55 +448,7 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
 
     @classmethod
     def model_profile(cls, hf_config) -> ModelProfile:
-        """The draft's family facts, including its verified numerics.
-
-        ``cache_family`` stays None: a DFlash draft's layout is its attention
-        config's, and the same draft serves targets of different families -- an
-        ordinary MHA view under an ordinary target, the target's own recipe
-        under a custom family. Naming a family here would contradict a custom
-        target family and be refused.
-
-        The draft is listed under ``rl-bitwise``: it builds from the host's
-        standard layers, owns no MoE, returns hidden states with
-        ``next_token_logits=None`` (so the Megatron-order vocabulary fold is not
-        on its path), and under attention DP reduces nothing of its own
-        (``Mapping.replicated_for_draft``, ``DFlash._replicate_head_over_attention_dp``).
-        At attention DP 1 it keeps the target's dense layout, so its MLP
-        all-reduces each layer through the envelope's batch-invariant
-        collectives, as the target's ``down_proj`` does. Three limits, none a
-        property of this class:
-
-        * The teacher-forced trainer-dump comparison (``docs/design/numerics.md``,
-          Acceptance) has not been run for a DFlash deployment: this is
-          development acceptance, not a trainer-alignment certification.
-        * Under ``--speculative-num-steps`` above 1 the verify is multi-token,
-          whose cache/scheduling invariance the envelope does not establish.
-        * A verify width the batch-invariant attention leaves do not cover cannot
-          meet the envelope whatever this listing says; a decode core planned
-          without ``batch_invariant`` is outside it.
-        """
-        return ModelProfile(
-            # Mirrors what ModelConfig derives for an unprofiled DFlash draft:
-            # MLA when the checkpoint asks for it, else the MHA default.
-            configure_attention=(
-                configure_mla_attention
-                if _is_dflash_mla_config(hf_config)
-                else configure_mha_attention
-            ),
-            cache_family=None,
-            linear_attention=None,
-            default_attention_backend=None,
-            request_token_history=False,
-            is_multimodal=False,
-            tokenizer_kwargs={},
-            attention_instances_per_layer=1,
-            numerics_envelopes=frozenset({"auto", "rl-bitwise"}),
-            # None: the draft takes the ordinary construction path, which
-            # ``configure_attention`` above has already shaped. A factory here
-            # would have to rebuild the whole AttnConfig, and registry.py only
-            # calls one when it is not None.
-            create_attention_config=None,
-        )
+        return dflash_model_profile(hf_config)
 
     def _checkpoint_capture_field(self, name: str):
         """A capture field from ``dflash_config``, else the top-level config."""
@@ -419,6 +501,8 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
     ) -> None:
         super().__init__()
         self.config = config
+        if global_server_args_dict["enable_draft_forward_batch_invariant"]:
+            _require_batch_invariant_draft(self.decoder_layer_cls, config, quant_config)
         # Under attention DP, a rank whose DP group holds no request skips the
         # draft, so the MLP is replicated (Mapping.replicated_for_draft) to
         # leave its peers no dense collective to wait on. At attention DP 1
@@ -439,7 +523,21 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
                 for i in range(int(config.num_hidden_layers))
             ]
         )
+        # The executor checks the physical context against the table the layers built.
+        self.rope_positions: int | None = min(
+            (
+                module.position_capacity
+                for module in self.layers.modules()
+                if isinstance(
+                    module, (RotaryEmbedding, Phi3LongRoPEScaledRotaryEmbedding)
+                )
+            ),
+            default=None,
+        )
         self.norm = RMSNorm(int(config.hidden_size), eps=eps)
+        # The draft's prepared fusions (prepare_communication_runtime).
+        self.fused_reduce_norm: LamportResidualRMSNorm | None = None
+        self.allreduce_fusion = False
         target_layer_ids = (getattr(config, "dflash_config", {}) or {}).get(
             "target_layer_ids"
         ) or (getattr(config, "target_layer_ids", None) or [])
@@ -461,6 +559,26 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         # Name the DFlash drafter reads off the draft model.
         self.block_size = read_checkpoint_block_size(config)
         self._residual_buffer: torch.Tensor | None = None
+        # A checkpoint that ships its own embedding table can carry a trained
+        # mask-token row that differs from the target's (the target never
+        # trains that reserved token). load_weights keeps only that row; the
+        # other rows come from the shared target embedding.
+        mask_token_id = (getattr(config, "dflash_config", {}) or {}).get(
+            "mask_token_id", getattr(config, "mask_token_id", None)
+        )
+        self.mask_token_id: int | None = (
+            None if mask_token_id is None else int(mask_token_id)
+        )
+        self.register_buffer(
+            "mask_embedding",
+            torch.zeros(int(config.hidden_size)),
+            persistent=False,
+        )
+        self.has_own_mask_embedding = False
+
+    def own_mask_embedding(self) -> torch.Tensor | None:
+        """The checkpoint's own mask-token embedding, if it ships one."""
+        return self.mask_embedding if self.has_own_mask_embedding else None
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project the concatenated target taps to normalized context rows.
@@ -521,7 +639,7 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         """The residual stream the layers accumulate into, cleared in place.
 
         The layers write through it, so it may not be shared with anything
-        that outlives one forward; nothing does. Growing it during CUDA graph
+        that outlives one forward; nothing does. Growing it during device graph
         capture would hand a later graph memory owned by an earlier graph's
         private pool, so capture allocates instead of resizing.
         """
@@ -534,7 +652,7 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
             or buffer.dtype != template.dtype
             or buffer.device != template.device
         ):
-            if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            if is_current_stream_capturing(template.device):
                 return torch.zeros_like(template)
             self._residual_buffer = torch.zeros_like(template)
             return self._residual_buffer
@@ -594,20 +712,97 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
 
         The layers build their MLP with ``reduce_results=False``; each layer's
         partial is reduced by the next layer's input norm, so the last one is
-        reduced here, fused with the norm as the layers' input norm is. Over a
-        dense group of one rank the reduce is a no-op.
+        reduced here the way the layers' input norm is. Over a dense group of
+        one rank the reduce is a no-op.
         """
         if residual is None:
             return self.norm(hidden_states)
-        if ctx.input_num_tokens > global_server_args_dict["comm_fusion_max_num_tokens"]:
-            hidden_states = all_reduce(hidden_states, self.mapping.dense.tp_group)
-            return self.norm(hidden_states, residual)[0]
-        return self.norm.forward_with_allreduce_fusion(
-            self.mapping.dense.tp_rank,
-            self.mapping.dense.tp_group,
+        hidden_states, _ = reduce_norm(
+            self.norm,
             hidden_states,
             residual,
-        )[0]
+            ctx,
+            self.mapping.dense,
+            self.fused_reduce_norm,
+            self.allreduce_fusion,
+        )
+        return hidden_states
+
+    def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
+        """Prepare the fusions of the draft's layer boundaries, before cache
+        sizing and graph capture: the draft's own reduce + norm, then the
+        fused all-reduce + norm's workspace over the draft's groups.
+
+        Args:
+            max_num_tokens: Most rows a forward carries.
+
+        Returns:
+            Whether the draft prepared anything.
+        """
+        prepared = self._prepare_fused_reduce_norm(max_num_tokens)
+        self.allreduce_fusion = prepare_reduce_norm_fusion(
+            self.mapping, int(self.config.hidden_size)
+        )
+        for layer in self.layers:
+            layer.allreduce_fusion = self.allreduce_fusion
+        return prepared or self.allreduce_fusion
+
+    def _prepare_fused_reduce_norm(self, max_num_tokens: int) -> bool:
+        """Prepare the fused reduce + norm of the draft's layer boundaries.
+
+        Collective: every rank prepares or declines alike, before cache
+        sizing and graph capture. Taken on gfx950 at TP4/TP8 for a BF16 draft
+        when the attention and dense groups are one group whose performance
+        route is Iris and whose all-reduce is already prepared (the
+        target's): the mailboxes come out of the headroom of the heap that
+        preparation sized, and an allocation past
+        it raises on every rank alike.
+
+        Args:
+            max_num_tokens: Most rows a forward carries; unused, the fused
+                path serves at most ``_FUSED_REDUCE_NORM_MAX_ROWS``.
+
+        Returns:
+            Whether the draft prepared anything.
+        """
+        del max_num_tokens
+        if self.fused_reduce_norm is not None:
+            return True
+        # Iris needs Gluon at import time, before its support check can run.
+        if not current_platform().is_cdna4:
+            return False
+
+        from tokenspeed_kernel.ops.communication.iris import (
+            iris_lamport_residual_rmsnorm_supported,
+            prepare_iris_lamport_residual_rmsnorm,
+        )
+
+        from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
+
+        mapping = self.mapping
+        group = mapping.attn.tp_group
+        backend = get_global_backend()
+        hidden_size = int(self.config.hidden_size)
+        # The kernel's predicate decides the device, group size and width.
+        if (
+            not iris_lamport_residual_rmsnorm_supported(
+                mapping.attn.tp_size, hidden_size, torch.bfloat16
+            )
+            or mapping.dense.tp_group != group
+            or self.fc.weight.dtype != torch.bfloat16
+            or not isinstance(backend, AutoBackend)
+            or not backend.can_prepare_all_reduce_buffers(group, torch.bfloat16)
+        ):
+            return False
+        all_reduce_state = backend.iris.state(group, torch.bfloat16)
+        if all_reduce_state is None:
+            return False
+        self.fused_reduce_norm = prepare_iris_lamport_residual_rmsnorm(
+            all_reduce_state, _FUSED_REDUCE_NORM_MAX_ROWS, hidden_size
+        )
+        for layer in self.layers:
+            layer.fused_reduce_norm = self.fused_reduce_norm
+        return True
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         stacked_params_mapping = [
@@ -628,6 +823,11 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
 
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
+                continue
+            if name in ("embed_tokens.weight", "model.embed_tokens.weight"):
+                if self.mask_token_id is not None:
+                    self.mask_embedding.copy_(loaded_weight[self.mask_token_id])
+                    self.has_own_mask_embedding = True
                 continue
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if f".{weight_name}." not in name:
@@ -734,6 +934,25 @@ def get_dflash_attention_window_sink(config: Any) -> int:
     if sink is None:
         return 0
     return int(sink)
+
+
+def get_dflash_window_tokens(config: Any, num_layers: int) -> int | None:
+    """The tokens a draft whose ``num_layers`` layers all slide reads: its
+    window and the row reading it.
+
+    None when a layer reads the whole history, the window keeps a sink, or
+    ``layer_types`` does not label every layer: such a draft needs its full
+    history kept.
+    """
+    layer_types = get_dflash_layer_types(config)
+    if (
+        not layer_types
+        or len(layer_types) != num_layers
+        or any(layer_type != "sliding_attention" for layer_type in layer_types)
+        or get_dflash_attention_window_sink(config)
+    ):
+        return None
+    return get_dflash_attention_sliding_window_size(config) + 1
 
 
 def _get_dflash_layer_sliding_window(config, layer_id: int) -> int:

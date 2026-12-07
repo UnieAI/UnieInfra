@@ -164,10 +164,8 @@ def test_other_kernels_receive_rows_quantized_per_token(
     assert call["A"].dtype == FP8 and tuple(call["A_scales"].shape) == (m, 1)
 
 
-@pytest.mark.parametrize("major,minor", [(9, 0), (12, 0)])
-def test_no_small_m_gemm_outside_sm100_to_sm107(arch, major, minor):
-    # SM120 lacks the 120 KiB of shared memory its tiles take.
-    arch(major, minor)
+def test_no_small_m_gemm_below_sm100(arch):
+    arch(9, 0)
     names = {
         spec.name
         for spec in KernelRegistry.get().get_for_operator(

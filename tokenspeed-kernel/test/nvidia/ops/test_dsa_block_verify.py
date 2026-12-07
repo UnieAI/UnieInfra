@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Seven- and eight-row DSA verification matches independent causal queries."""
+"""Speculative DSA verification matches independent causal queries."""
 
 from __future__ import annotations
 
@@ -27,8 +27,6 @@ import torch
 from ops.test_attention_dsa import _pack_index_k_cache
 from tokenspeed_kernel.numerics.torch.attention.dsa import torch_dsa_sparse_attention
 from tokenspeed_kernel.ops.attention.dsa import dsa_decode, dsa_decode_topk, dsa_plan
-from tokenspeed_kernel.platform import current_platform
-from tokenspeed_kernel.registry import KernelRegistry
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
@@ -36,7 +34,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("width", [7, 8])
+@pytest.mark.parametrize("width", [1, 5, 7, 8])
 def test_deep_gemm_block_verify_matches_expanded_queries(width):
     torch.manual_seed(91)
     page_size, pages, heads, topk = 64, 64, 32, 2048
@@ -74,10 +72,13 @@ def test_deep_gemm_block_verify_matches_expanded_queries(width):
             index_k_cache=keys,
             seq_lens_2d=plan_lengths,
             plan=dsa_plan(
-                page_size=page_size, seq_lens_2d=plan_lengths, solution="deep_gemm"
+                page_size=page_size,
+                seq_lens_2d=plan_lengths.view(-1, width if grouped else 1),
+                solution="deep_gemm",
             ),
             solution="deep_gemm",
             slot_order="selection",
+            logits_dtype=torch.float32,
         )
 
     def check(actual, expected):
@@ -109,18 +110,6 @@ def test_deep_gemm_block_verify_matches_expanded_queries(width):
 @pytest.mark.parametrize("solution", ["flashinfer_trtllm", "triton"])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_block_verify_attention_matches_causal_reference(width, solution, dtype):
-    platform = current_platform()
-    if not KernelRegistry.get().get_for_operator(
-        "attention", "dsa_decode", platform=platform, solution=solution
-    ):
-        pytest.skip(f"the {solution} DSA solution is not offered on this GPU")
-    # SM120's tensor-core leaf serves groups of up to six rows, so a seven- or
-    # eight-row group runs the portable leaf while the q_len=1 run takes the
-    # tensor-core one: the two agree to the reference tolerance, not bit for bit.
-    sm120 = platform.is_nvidia and platform.arch_version.major == 12
-    tolerance = {"rtol": 0, "atol": 0}
-    if solution == "triton" and sm120:
-        tolerance = {"rtol": 1e-2, "atol": 1e-3}
     torch.manual_seed(117)
     rows, heads, capacity, topk = 2 * width, 8, 4096, 2048
     q = (torch.randn(rows, heads, 576, device="cuda") * 0.1).to(dtype)
@@ -154,7 +143,7 @@ def test_block_verify_attention_matches_causal_reference(width, solution, dtype)
         )
 
     actual = run(width)
-    torch.testing.assert_close(actual, run(1), **tolerance)
+    torch.testing.assert_close(actual, run(1), rtol=0, atol=0)
     # FP8 FlashInfer rounds unlike the FP32 reference, so its oracle is the q_len=1 run.
     if dtype == torch.bfloat16 or solution == "triton":
         reference = torch_dsa_sparse_attention(
@@ -175,4 +164,4 @@ def test_block_verify_attention_matches_causal_reference(width, solution, dtype)
     q.copy_((torch.randn(rows, heads, 576, device="cuda") * 0.1).to(dtype))
     graph.replay()
     torch.cuda.synchronize()
-    torch.testing.assert_close(captured, run(1), **tolerance)
+    torch.testing.assert_close(captured, run(1), rtol=0, atol=0)

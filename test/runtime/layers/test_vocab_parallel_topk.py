@@ -22,8 +22,10 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -227,6 +229,48 @@ def test_an_fp8_head_copy_projects_through_its_dequantized_rows() -> None:
     )
 
 
+def _bf16_head(vocab: int, hidden: int, seed: int):
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
+
+    head = ParallelLMHead(
+        vocab, hidden, params_dtype=torch.bfloat16, tp_rank=0, tp_size=1, tp_group=(0,)
+    )
+    torch.manual_seed(seed)
+    with torch.no_grad():
+        head.weight.copy_(torch.randn_like(head.weight) * 0.05)
+    return head
+
+
+def test_a_live_target_update_requantizes_the_drafts_fp8_head_in_place() -> None:
+    """An Eagle / MTP drafter's refresh re-copies the shared head into the
+    FP8 tensors captured graphs read."""
+    from tokenspeed.runtime.execution.drafter.eagle import Eagle
+    from tokenspeed.runtime.layers.dense.fp8_weight_only import (
+        Fp8WeightOnlyLMHead,
+        quantize_fp8_weight_rows,
+    )
+
+    head = _bf16_head(320, 64, seed=15)
+    draft = torch.nn.Module()
+    draft.lm_head = Fp8WeightOnlyLMHead(head)
+    weight, scale = draft.lm_head.weight, draft.lm_head.weight_scale
+    addresses = (weight.data_ptr(), scale.data_ptr())
+
+    class _DraftRunner:
+        model = draft
+
+    drafter = Eagle.__new__(Eagle)
+    drafter.draft_model_runner = _DraftRunner()
+    with torch.no_grad():
+        head.weight.mul_(-2.0)  # a live update writes the target's head in place
+    drafter.on_target_weights_updated()
+
+    expected_q, expected_scale = quantize_fp8_weight_rows(head.weight.data)
+    assert (weight.data_ptr(), scale.data_ptr()) == addresses
+    assert torch.equal(weight.view(torch.uint8), expected_q.view(torch.uint8))
+    assert torch.equal(scale, expected_scale)
+
+
 @_needs_nvfp4
 def test_a_quantized_head_picks_candidates_through_the_padding_slice(
     monkeypatch,
@@ -324,7 +368,8 @@ def test_a_later_rank_packs_global_ids_beside_its_values(monkeypatch) -> None:
     )
     selector(hidden_states)
 
-    values, ids = torch.topk(hidden_states @ weight.T, top_k, dim=-1, sorted=False)
+    order = torch.sort(hidden_states @ weight.T, dim=-1, descending=True, stable=True)
+    values, ids = order.values[:, :top_k], order.indices[:, :top_k]
     assert torch.equal(sent[0][:, :top_k], values)
     assert torch.equal(sent[0][:, top_k:], (ids + shard).float())
 
@@ -404,6 +449,33 @@ def test_radix_shard_topk_picks_the_same_candidates_as_torch() -> None:
         got = torch.gather(logits.float(), 1, ids.long())
         assert sorted(got.flatten().tolist()) == sorted(want.flatten().tolist())
         torch.testing.assert_close(values.float(), got, atol=1e-2, rtol=0)
+
+
+def _kernel_test_utils():
+    helper = Path(__file__).resolve().parents[3] / "tokenspeed-kernel/test/utils.py"
+    spec = importlib.util.spec_from_file_location("kernel_test_utils", helper)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_no_row_count_compiles_the_radix_topk_after_the_probe() -> None:
+    """The row count picks the radix kernel's chunking, so the probe compiles
+    every chunking a call up to ``max_rows`` rows can take."""
+    head = SimpleNamespace(weight=torch.zeros(1, device="cuda", dtype=torch.bfloat16))
+    # Muse Spark's vocabulary shard at TP4; 96 rows reach every chunking.
+    cols, max_rows = 202048 // 4, 96
+    selector = _selector(head, 4, 16, max_rows, cols * 4)
+    selector._radix_topk = selector._probe_radix_topk(cols)
+    if selector._radix_topk is None:
+        pytest.skip("vendored radix top-k is not built here")
+
+    logits = torch.randn(max_rows, cols, device="cuda", dtype=torch.bfloat16)
+    with _kernel_test_utils().assert_no_cute_compile():
+        for rows in range(1, max_rows + 1):
+            selector._shard_topk(logits[:rows])
+        torch.cuda.synchronize()
 
 
 if __name__ == "__main__":

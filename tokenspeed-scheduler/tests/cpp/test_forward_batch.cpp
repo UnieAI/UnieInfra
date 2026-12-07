@@ -267,7 +267,7 @@ TEST(ForwardBatch, ReclaimedPrefixUsesCompactWindowAndRaggedRowsStayAligned) {
     GroupSource& full = sources.AddGroup("full");
     auto& reclaimed = full.AddRow({1, 2, 3, 4, 5, 6, 7, 8});
     const auto ids = PageIds(full, reclaimed);
-    full.allocator.ReclaimExpired(full.pool, reclaimed, /*num_expired_blocks=*/6);
+    full.allocator.ReclaimExpired(full.pool, reclaimed, /*expired_block_end=*/6);
 
     std::vector<ForwardOperation> ops;
     PrefillOperation with_prefix;
@@ -293,7 +293,7 @@ TEST(ForwardBatch, AllReclaimedRowsKeepLogicalZeroWidthWindow) {
     Sources sources;
     GroupSource& full = sources.AddGroup("full");
     auto& row = full.AddRow({1, 2, 3, 4});
-    full.allocator.ReclaimExpired(full.pool, row, /*num_expired_blocks=*/4);
+    full.allocator.ReclaimExpired(full.pool, row, /*expired_block_end=*/4);
     std::vector<ForwardOperation> ops;
     PrefillOperation prefill;
     prefill.request_id = "all-reclaimed";
@@ -317,6 +317,8 @@ TEST(ForwardBatch, PrefillBeforeDecodeKeepsRowsAligned) {
     DecodeOperation decode;
     decode.request_id = "d";
     decode.request_pool_index = 3;
+    decode.execution_slot = 2;
+    decode.execution_slot_fresh = false;
     decode.input_length = 1;
     decode.prefill_length = 6;
     decode.decode_input_id = 99;
@@ -324,6 +326,8 @@ TEST(ForwardBatch, PrefillBeforeDecodeKeepsRowsAligned) {
     PrefillOperation prefill;
     prefill.request_id = "p";
     prefill.request_pool_index = 5;
+    prefill.execution_slot = 5;
+    prefill.execution_slot_fresh = true;
     prefill.prefill_length = 4;
     const std::vector<std::int32_t> prefill_tokens{7, 8};
     prefill.input_ids = prefill_tokens;
@@ -338,6 +342,8 @@ TEST(ForwardBatch, PrefillBeforeDecodeKeepsRowsAligned) {
     EXPECT_EQ(batch.request_ids, (std::vector<std::string>{"p", "d"}));
     // The per-request fields follow the rows through the partition.
     EXPECT_EQ(batch.request_pool_indices, (std::vector<std::int32_t>{5, 3}));
+    EXPECT_EQ(batch.execution_slots, (std::vector<std::int32_t>{5, 2}));
+    EXPECT_EQ(batch.execution_slot_fresh, (std::vector<bool>{true, false}));
     EXPECT_EQ(batch.input_lengths, (std::vector<std::int32_t>{2, 1}));
     EXPECT_EQ(batch.prefill_lengths, (std::vector<std::int32_t>{4, 6}));
     EXPECT_EQ(nested.at("full").at(0), PageIds(full, prefill_row));
@@ -395,7 +401,7 @@ TEST(ForwardBatch, AbsoluteRowsMaterializeOnceAcrossThreads) {
     Sources sources;
     GroupSource& full = sources.AddGroup("full");
     auto& row = full.AddRow({1, 2, 3, 4, 5});
-    full.allocator.ReclaimExpired(full.pool, row, /*num_expired_blocks=*/3);
+    full.allocator.ReclaimExpired(full.pool, row, /*expired_block_end=*/3);
     const auto expected = PageIds(full, row);
     std::vector<ForwardOperation> ops;
     PrefillOperation prefill;

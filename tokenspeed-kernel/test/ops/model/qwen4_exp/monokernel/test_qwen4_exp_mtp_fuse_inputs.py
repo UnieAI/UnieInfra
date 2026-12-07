@@ -23,8 +23,6 @@ in one launch) against the model's eager math."""
 
 from __future__ import annotations
 
-import math
-
 import pytest
 import torch
 from tokenspeed_kernel.ops.model.qwen4_exp.monokernel import (
@@ -84,38 +82,36 @@ def _run(kernel, ops) -> torch.Tensor:
     return out
 
 
-@pytest.mark.parametrize("rows", [1, 2, 3, 4])
+@pytest.mark.parametrize("rows", [1, 2, 3, 4, 6, 8])
 def test_mtp_fuse_inputs_matches_the_model_math(rows):
-    kernel = select_qwen4_exp_mtp_fuse_inputs_kernel(4)
+    kernel = select_qwen4_exp_mtp_fuse_inputs_kernel(8)
     ops = _operands(rows, rows)
     got, ref = _run(kernel, ops), _reference(ops)
     # Only the linears' FP32 summation order differs. A linear's output can
     # then round one BF16 step apart, and the add can cancel, so the bound is
     # one BF16 step (2**-8 relative) of the largest output, and few elements
     # differ at all.
-    # A BF16 step is 2**-8 to 2**-7 of a value, so the bound is the step of the
-    # largest output's binade (2**-7 of its upper edge). SM120's mma.sync sums K
-    # in another order than the reference's cuBLAS: up to 1.2e-3 of the elements
-    # differ there (the same bits at every BK and stage count).
-    largest = ref.float().abs().max().item()
-    step = 2 ** (math.floor(math.log2(largest)) - 7)
+    step = 2**-8 * ref.float().abs().max().item()
     torch.testing.assert_close(got.float(), ref.float(), rtol=0, atol=step)
-    assert (got != ref).float().mean().item() < 2e-3
+    assert (got != ref).float().mean().item() < 1e-3
 
 
-def test_rows_equal_one_row_launches():
-    kernel = select_qwen4_exp_mtp_fuse_inputs_kernel(4)
-    ops = _operands(4, 7)
+@pytest.mark.parametrize("rows", [4, 8])
+def test_rows_equal_one_row_launches(rows):
+    kernel = select_qwen4_exp_mtp_fuse_inputs_kernel(8)
+    ops = _operands(rows, 7)
     together = _run(kernel, ops)
-    for r in range(4):
+    for r in range(rows):
         one = dict(ops, input_ids=ops["input_ids"][r : r + 1])
         one["hidden"] = ops["hidden"][r : r + 1]
         assert torch.equal(_run(kernel, one)[0], together[r])
 
 
 def test_row_count_does_not_recompile():
-    kernel = select_qwen4_exp_mtp_fuse_inputs_kernel(4)
+    """Row counts compile once per bucket of 4-row tiles (1-4, 5-8)."""
+    kernel = select_qwen4_exp_mtp_fuse_inputs_kernel(8)
     _run(kernel, _operands(1, 0))
+    _run(kernel, _operands(5, 5))
     with assert_no_triton_compile(_qwen4_exp_mtp_fuse_inputs_kernel):
-        for rows in (2, 3, 4, 1):
+        for rows in (2, 3, 4, 1, 6, 7, 8):
             _run(kernel, _operands(rows, rows))

@@ -32,10 +32,6 @@ from tokenspeed.runtime.pd.cache_protocol import (
     build_arena_cache_transfer_contract,
     build_cache_fields_by_producer_step,
 )
-from tokenspeed.runtime.pd.decode_executor import DisaggDecodeExecutor
-from tokenspeed.runtime.pd.mooncake.entities import KVManagerArgs
-from tokenspeed.runtime.pd.prefill_executor import DisaggPrefillExecutor
-from tokenspeed.runtime.pd.utils import TransferBackend
 
 
 @dataclasses.dataclass
@@ -128,23 +124,3 @@ def get_kv_args(
         cache_fields_by_stage=cache_fields_by_stage,
         wire_cache_layout=wire_layout,
     )
-
-
-# --- definitions restored from the pre-merge branch (D3-3) ---
-
-
-def create_kv_transfer(
-    mode: str,
-    backend: TransferBackend,
-    args: KVManagerArgs,
-    kv_args: KVArgs,
-    gloo_group,
-):
-    if backend not in (TransferBackend.MOONCAKE, TransferBackend.MOONCAKE.value):
-        raise NotImplementedError("CachePD supports only the Mooncake backend")
-    if mode == "prefill":
-        return DisaggPrefillExecutor(args, kv_args, gloo_group)
-    elif mode == "decode":
-        return DisaggDecodeExecutor(args, kv_args, gloo_group)
-    else:
-        raise NotImplementedError(f"Unsupported disaggregation mode: {mode}")

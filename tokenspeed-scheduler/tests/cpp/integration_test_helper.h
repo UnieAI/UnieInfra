@@ -24,7 +24,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <optional>
 #include <set>
 #include <string>
@@ -48,6 +47,7 @@ namespace tokenspeed {
 // build does.
 struct SchedulerTestAccess {
     static CacheCoordinator& Coordinator(Scheduler& scheduler) { return scheduler.coordinator_; }
+    static StorageTransferManager& Storage(Scheduler& scheduler) { return *scheduler.storage_transfers_; }
     static const BlockPool& Pool(const Scheduler& scheduler) { return scheduler.block_pool_; }
     static BlockPool& Pool(Scheduler& scheduler) { return scheduler.block_pool_; }
     // A metadata-only fill still needs the same token descriptors as a real
@@ -56,8 +56,7 @@ struct SchedulerTestAccess {
                                      std::int32_t first_page) {
         scheduler.registerKvEventPrefixPages(request, hashes, first_page, static_cast<std::int32_t>(hashes.size()));
     }
-    static void RecordAdmittedPages(Scheduler& scheduler, ExecutionPlan& plan,
-                                    const CacheCoordinator::AdmissionResult& result) {
+    static void RecordAdmittedPages(Scheduler& scheduler, ExecutionPlan& plan, const AdmissionResult& result) {
         scheduler.recordAdmittedPages(plan, result);
     }
     static std::uint64_t DecodeAdmissions(const Scheduler& scheduler) { return scheduler.decode_admissions_; }
@@ -68,6 +67,21 @@ struct SchedulerTestAccess {
     // Whether the request's prompt prefix hashes have been computed.
     static bool PromptHashed(Scheduler& scheduler, const std::string& request_id) {
         return scheduler.findRequest(request_id)->prompt_prefix_hashes_.has_value();
+    }
+    // A capacity retraction of a quiescent resident past its victim probe
+    // (Scheduler::retractVictim), aborting it as its callers do when the image
+    // is refused, built into `plan`. Returns the refusal, if any.
+    static std::optional<ImageShortfall> RetractVictim(Scheduler& scheduler, const std::string& request_id,
+                                                       ExecutionPlan& plan) {
+        Request* victim = scheduler.findRequest(request_id);
+        Scheduler::PlanBuild build{plan,
+                                   Scheduler::PlanOptions{.allow_prefill = true, .apply_prefill_watermark = false}};
+        std::vector<WriteBackOperation> write_back_operations;
+        const std::optional<ImageShortfall> shortfall = scheduler.retractVictim(*victim, build, write_back_operations);
+        if (shortfall) {
+            scheduler.onImageDoesNotFit(*victim, *shortfall, build);
+        }
+        return shortfall;
     }
 };
 
@@ -90,31 +104,6 @@ inline void SetTestSnapshotPool(SchedulerConfig& cfg) {
     cfg.max_retracted_requests = std::max(cfg.max_batch_size, 1);
 }
 
-// Sets an environment variable while alive and restores its previous state. A
-// suite holds one as a member to pin a scheduler knob (the Scheduler reads
-// TOKENSPEED_* variables when it is constructed) for a whole test.
-class ScopedEnvVar {
-public:
-    ScopedEnvVar(const char* name, const char* value) : name_(name) {
-        if (const char* previous = std::getenv(name)) {
-            previous_ = previous;
-        }
-        ::setenv(name, value, 1);
-    }
-    ~ScopedEnvVar() {
-        if (previous_.has_value()) {
-            ::setenv(name_.c_str(), previous_->c_str(), 1);
-        } else {
-            ::unsetenv(name_.c_str());
-        }
-    }
-    ScopedEnvVar(const ScopedEnvVar&) = delete;
-    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
-
-private:
-    std::string name_;
-    std::optional<std::string> previous_;
-};
 class SchedulerTestSuite : public ::testing::Test {
 protected:
     // Subclasses can override this to customize the config.

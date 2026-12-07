@@ -142,6 +142,10 @@ def resolve_dtype(kv_cache_dtype_str: str) -> torch.dtype:
     elif kv_cache_dtype_str == "mxfp8":
         # fp8-e4m3 data; the UE8M0 scale sidecar lives in the pool's scale buffers (kv_cache_mxfp8)
         return torch.float8_e4m3fn
+    elif kv_cache_dtype_str == "nvfp4":
+        # Packed E2M1 pairs; the pool stores uint8 payloads of half the head
+        # dim plus one E4M3 scale byte per 16 channels (Qwen4-Exp QSA only).
+        return torch.float4_e2m1fn_x2
     else:
         raise ValueError(f"Unsupported kv_cache_dtype: {kv_cache_dtype_str!r}")
 
@@ -163,6 +167,8 @@ class AttnComponentSpec:
 class SoftmaxAttnConfig(AttnComponentSpec):
     """Base of the softmax-attention families (MHA / MLA / DSA / MSA)."""
 
+    # Optional model-specific implementation of this paged attention family.
+    paged_backend_cls: type | None = None
     is_dsa: ClassVar[bool] = False
     # Whether this family stores a latent KV page (MLA and its DSA variant) as
     # opposed to K/V head rows (MHA, MSA). A draft of the latter kind plans an
@@ -296,29 +302,33 @@ class AttnConfig:
                 raise ValueError(
                     "DSA query context parallelism requires KVP equal to QCP"
                 )
-            if torch.device(self.device).type != "cuda":
-                raise ValueError("GPU query context parallelism requires CUDA")
-            # The sharded KV write gathers the rotated latent and stores it
-            # with latent_store, which writes native (bf16) rows only.
+            device_type = torch.device(self.device).type
+            if device_type != "cuda" and not (is_v41 and device_type == "npu"):
+                raise ValueError("QCP requires CUDA, or Ascend NPU for V4.1")
+            # The sharded write gathers BF16 rotated latent rows, then
+            # latent_store writes native rows or packs group-32 MXFP8 rows.
+            native_bf16 = (
+                self.kv_cache_dtype is torch.bfloat16 and not self.kv_cache_mxfp8
+            )
+            packed_mxfp8 = self.kv_cache_dtype is torch.uint8 and self.kv_cache_mxfp8
             if not is_v41 and (
-                self.kv_cache_dtype is not torch.bfloat16
-                or self.kv_cache_mxfp8
+                not (native_bf16 or packed_mxfp8)
                 or self.kv_cache_quant_method != "none"
             ):
                 raise ValueError(
-                    "query context parallelism requires a bf16 KV cache; got "
+                    "query context parallelism requires a bf16 or packed MXFP8 KV cache; got "
                     f"{self.kv_cache_dtype} (mxfp8={self.kv_cache_mxfp8}, quant "
                     f"method {self.kv_cache_quant_method!r})"
                 )
         if self.kvp_size > 1:
             softmax = softmax_components[0]
             if self.is_draft and not softmax.is_latent_kv:
-                # A block drafter of its own attention family (DFlash: a GQA
-                # stack storing K/V head rows) shares the target's full-history
-                # group (check_block_drafter_storage), so page-sharding that
-                # group puts head-partitioned K/V inside a sharded group, which
-                # PD refuses to transfer (ts-pd layout/route.rs). Refused here,
-                # at startup, not per request once traffic arrives.
+                # A draft storing K/V head rows in the target's page-sharded
+                # full-history group puts head-partitioned K/V inside a sharded
+                # group, which PD refuses to transfer (ts-pd layout/route.rs).
+                # An MHA draft is configured without KVP instead
+                # (model_wide_kwargs). Refused here, at startup, not per
+                # request once traffic arrives.
                 raise ValueError(
                     "--kv-parallel-size > 1 page-shards the cache group a "
                     "block drafter shares with the target, but this draft "
@@ -388,6 +398,7 @@ def model_wide_kwargs(
     draft_block_causal: bool = False,
     speculative_num_draft_tokens: int | None = None,
     shards_query_context: bool = False,
+    shards_kv_history: bool = True,
 ) -> dict:
     """The AttnConfig fields shared by every family's generate().
 
@@ -398,6 +409,13 @@ def model_wide_kwargs(
     ``shards_query_context`` says whether this family can compute a query
     context parallel shard (GPU DSA through the MLA config, and V4.1). It only
     affects a draft config; ``__post_init__`` refuses a target that cannot shard.
+
+    ``shards_kv_history`` says whether this family's draft can live in a
+    page-sharded history group. One that stores K/V head rows cannot (PD
+    cannot transfer them out of one), nor can an MLA block draft whose every
+    layer slides (MLA DCP decode reads no window), so it is configured without
+    KVP and its recipe must give it an unsharded group; the registry refuses a
+    plan that page-shards it.
     """
     max_bs = server_args.max_num_seqs // (
         server_args.data_parallel_size or server_args.mapping.attn.dp_size
@@ -424,10 +442,11 @@ def model_wide_kwargs(
     # over them whole (the DFlash drafter builds its logits metadata with
     # ``query_shard=None``), so it is configured unsharded.
     draft_unsharded = is_draft and not shards_query_context
+    draft_history_unsharded = is_draft and not shards_kv_history
     kwargs.update(
-        kvp_size=attn_mapping.kvp_size,
-        kvp_rank=attn_mapping.kvp_rank,
-        kvp_group=attn_mapping.kvp_group,
+        kvp_size=1 if draft_history_unsharded else attn_mapping.kvp_size,
+        kvp_rank=0 if draft_history_unsharded else attn_mapping.kvp_rank,
+        kvp_group=(0,) if draft_history_unsharded else attn_mapping.kvp_group,
         qcp_size=1 if draft_unsharded else attn_mapping.qcp_size,
         qcp_rank=0 if draft_unsharded else attn_mapping.qcp_rank,
         qcp_group=(0,) if draft_unsharded else attn_mapping.qcp_group,

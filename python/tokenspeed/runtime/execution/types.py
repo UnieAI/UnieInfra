@@ -22,13 +22,13 @@
 
 from __future__ import annotations
 
-from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import torch
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.execution._draft_overlap import RoundFence
     from tokenspeed.runtime.grammar.capturable_grammar import (
         GrammarStepCompletion,
     )
@@ -276,7 +276,9 @@ class ForwardLogprobs:
     tokens': the planned prompt rows' (``ForwardContext.input_logprob_rows``),
     and the top-k alternatives of those rows and of the prefill rows' sampled
     tokens (``ForwardContext.sampled_top_k``). A forward that asked for none of
-    them -- every captured graph among them -- returns None in its place.
+    them returns None in its place. Captured decode graphs may carry fixed-width
+    full-vocabulary binary rows and their sampled logprobs; prompt/top-logprob
+    lists remain eager-only.
     """
 
     input_token_logprobs: torch.Tensor | None = None
@@ -284,6 +286,8 @@ class ForwardLogprobs:
     input_top_logprobs_idx: torch.Tensor | None = None
     output_top_logprobs_val: torch.Tensor | None = None
     output_top_logprobs_idx: torch.Tensor | None = None
+    full_vocab_topk: torch.Tensor | None = None
+    full_vocab_logprobs: torch.Tensor | None = None
 
     @classmethod
     def of(cls, logits_output: Any) -> ForwardLogprobs | None:
@@ -294,6 +298,8 @@ class ForwardLogprobs:
             input_top_logprobs_idx=logits_output.input_top_logprobs_idx,
             output_top_logprobs_val=logits_output.sampled_top_logprobs_val,
             output_top_logprobs_idx=logits_output.sampled_top_logprobs_idx,
+            full_vocab_topk=logits_output.full_vocab_topk,
+            full_vocab_logprobs=logits_output.full_vocab_logprobs,
         )
         return None if logprobs.is_empty() else logprobs
 
@@ -302,24 +308,38 @@ class ForwardLogprobs:
 
     def to_host(self) -> ForwardLogprobs:
         """Non-blocking D2H copies, landed by the result's copy event."""
-        return ForwardLogprobs(
-            **{
-                name: None if value is None else value.to("cpu", non_blocking=True)
-                for name, value in vars(self).items()
-            }
-        )
-
-
-@dataclass
-class PoolerForwardResult:
-    """What a pooling forward returns in place of (tokens, lengths, logprobs).
-
-    Kept as its own type rather than reusing the token tuple: an embedding
-    tensor smuggled through ``output_tokens`` would be silently clamped to the
-    vocab range and packed as int32 by the generative D2H path.
-    """
-
-    embeddings: torch.Tensor
+        fields = dict(vars(self))
+        rows, sampled = fields.pop("full_vocab_topk"), fields.pop("full_vocab_logprobs")
+        landed = {}
+        for name, value in fields.items():
+            # Preserve ordinary logprob copies, including CPU storage reuse.
+            landed[name] = None if value is None else value.to("cpu", non_blocking=True)
+        if rows is not None:
+            if sampled is None or sampled.shape != rows.shape[:1]:
+                raise ValueError("binary rows must have one sampled logprob per row")
+            n, width = rows.shape
+            if (
+                rows.stride() != (width + 1, 1)
+                or sampled.stride() != (width + 1,)
+                or (
+                    n > 0
+                    and sampled.data_ptr()
+                    != rows.data_ptr() + width * rows.element_size()
+                )
+            ):
+                raise ValueError(
+                    "binary rows and sampled scores must share the packed output"
+                )
+            packed = rows.as_strided((n, width + 1), (width + 1, 1))
+            host = torch.empty(
+                packed.shape, dtype=torch.int32, device="cpu", pin_memory=True
+            )
+            host.copy_(packed, non_blocking=True)
+            landed["full_vocab_topk"] = host[:, :-1]
+            landed["full_vocab_logprobs"] = host[:, -1].view(torch.float32)
+        elif sampled is not None:
+            raise ValueError("sampled full-vocabulary scores require binary rows")
+        return ForwardLogprobs(**landed)
 
 
 @dataclass
@@ -339,7 +359,7 @@ class ModelExecutionResult:
     """
 
     output_tokens: torch.Tensor
-    copy_event: torch.cuda.Event | None = None
+    copy_event: torch.cuda.Event | RoundFence | None = None
     output_lengths: torch.Tensor | None = None
     grammar_completion: GrammarStepCompletion | None = None
     # Per-position fp32 logprob of the sampled token, same layout as output_tokens.
@@ -354,13 +374,13 @@ class ModelExecutionResult:
     next_input_ids: torch.Tensor | None = None
     # Per-request NaN-guard flags (int32, [bs]); None when the guard is disabled.
     output_nan_flags: torch.Tensor | None = None
+    # Per-request device verdicts (int32, [bs]): 0 while the request runs,
+    # REQUEST_ENDED once the device ended it (tokenspeed_kernel.ops.metadata.
+    # stop_conditions); None from a forward that reports none.
+    output_request_ends: torch.Tensor | None = None
     # Optional verify-input snapshot used by speculative diagnostics. Layout is
     # [batch, verify_width]: anchor followed by draft candidate token ids.
     spec_candidate_tokens: torch.Tensor | None = None
-    # Embedding serving only: one pooled vector per request, [bs, hidden].
-    # Mutually exclusive with output_tokens -- a pooling forward samples
-    # nothing, so output_tokens is empty when this is set.
-    output_embeddings: torch.Tensor | None = None
     # Prompt (input) logprobs of the rows ``input_logprob_plan`` named, flat
     # fp32 in plan order; None when the forward gathered none (no plan, or a
     # pipeline stage without logits). The plan rides along so the commit path
@@ -374,10 +394,12 @@ class ModelExecutionResult:
     input_top_logprobs_idx: torch.Tensor | None = None
     output_top_logprobs_val: torch.Tensor | None = None
     output_top_logprobs_idx: torch.Tensor | None = None
+    full_vocab_topk: torch.Tensor | None = None
+    full_vocab_logprobs: torch.Tensor | None = None
     _synced: bool = field(default=False, init=False, repr=False, compare=False)
 
     def sync(self) -> None:
-        """Block until this result's D2H copy has landed.
+        """Block until output copies and any retained draft tail have completed.
 
         Called exactly once, by the commit (``HostDataPlane.complete``) — the
         single gate between the forward thread and the control plane.
@@ -394,32 +416,3 @@ class ModelExecutionResult:
             raise RuntimeError("copy_event is required before synchronizing results.")
         self.copy_event.synchronize()
         self._synced = True
-
-
-# --- definitions restored from the pre-merge branch (D3-3) ---
-
-
-@dataclass
-class PendingExecution:
-    """A forward submitted to the forward thread, awaiting its result.
-
-    The control plane's ``in_flight`` queue holds these instead of raw
-    ``ModelExecutionResult``s. ``result()`` joins the forward-thread future
-    (all launches + D2H issued) and then syncs the copy event (D2H landed).
-    Only commit blocks here — the dispatch path never waits, which is what
-    keeps a backpressured stage's launches from stalling the control plane.
-
-    Also the only place a ``ModelExecutionResult`` crosses back, which is
-    what makes the sync exactly-once: the future is private and the result
-    is memoized.
-    """
-
-    _future: Future
-    _result: ModelExecutionResult | None = field(default=None, init=False, repr=False)
-
-    def result(self) -> ModelExecutionResult:
-        if self._result is None:
-            results = self._future.result()
-            results.sync()
-            self._result = results
-        return self._result

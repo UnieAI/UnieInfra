@@ -180,9 +180,12 @@ class _CPUInputGraph(PrefillGraph):
             max_cudagraph_capture_size=1,
             model_is_mrope=False,
             autotune_cache_key=None,
+            enable_dp_local_cuda_graph=False,
             prefill_only=False,
             decode_only_attention=False,
             prefill_graph_capture_batch_sizes=None,
+            full_vocab_top_k=0,
+            full_vocab_top_k_solution=None,
             input_logprob_chunk_tokens=4,
             enable_speculative_sampling=False,
             query_shard_size=1,
@@ -191,6 +194,7 @@ class _CPUInputGraph(PrefillGraph):
             disable_prefill_graph=False,
             prefill_graph_max_tokens=4,
             prefill_graph_capture_sizes=[4],
+            acl_graph_memory_policy="discard",
         )
         runner = _CPURunner(model, _RunnerConfig(False), True, False)
         super().__init__(
@@ -199,10 +203,12 @@ class _CPUInputGraph(PrefillGraph):
             token_to_kv_pool=None,
             input_buffers=None,
             config=config,
+            memory_saver_adapter=TorchMemorySaverAdapter.create(
+                enable=False, device="cpu"
+            ),
             drafter=None,
             num_warmup=0,
             graph_supported=True,
-            memory_saver_adapter=TorchMemorySaverAdapter.create(enable=False),
         )
         weight = self.inner_model.embed_tokens.weight
         self._input_embeds_buf = torch.full(
@@ -315,8 +321,6 @@ def test_media_scatter_does_not_normalize_encoder_rows() -> None:
     )
     context = MultimodalForwardContext(
         mm_inputs=[MultimodalInputs(mm_items=[item])],
-        request_ids=["r0"],
-        request_pool_indices=[1],
         extend_prefix_lens=[0],
         extend_seq_lens=[3],
         max_encoder_tokens=4,

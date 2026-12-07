@@ -34,6 +34,7 @@ import torch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from runtime.cache_pool_test_utils import make_mha_pool_for_groups  # noqa: E402
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
@@ -54,6 +55,12 @@ from tokenspeed.runtime.execution.memory_delta import (  # noqa: E402
 )
 from tokenspeed.runtime.execution.model_executor import ModelExecutor  # noqa: E402
 from tokenspeed.runtime.layers.attention import utils as attn_utils  # noqa: E402
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (  # noqa: E402
+    CacheGroupSpec,
+)
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import (  # noqa: E402
+    TorchMemorySaverAdapter,
+)
 
 MIB = 1 << 20
 GIB = 1 << 30
@@ -506,6 +513,7 @@ def test_the_drafters_own_pool_is_declared_captured_and_labelled() -> None:
     )
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.device = "cuda"
+    executor.config = SimpleNamespace(enable_cudagraph_gc=False)
     executor.drafter = drafter
     executor.forward_step = SimpleNamespace(
         disable=True, capture_ladders=lambda entries: {}, stream="stream"
@@ -555,8 +563,10 @@ def test_the_drafter_extend_graphs_are_declared_captured_and_labelled() -> None:
     buckets = [16, 32, 48, 64, 80, 96, 112]
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.device = "cuda"
+    executor.config = SimpleNamespace(enable_cudagraph_gc=False)
     executor.drafter = Drafter()
     executor.draft_attn_backend = "draft backend"
+    executor.memory_saver_adapter = TorchMemorySaverAdapter.create(False, device="cpu")
     executor.forward_step = SimpleNamespace(
         disable=True, capture_ladders=lambda entries: {}, stream="stream"
     )
@@ -610,21 +620,54 @@ def test_the_drafter_extend_graphs_are_declared_captured_and_labelled() -> None:
     assert dummies == [(48, 2, "draft backend")]
 
 
-def test_the_boot_step_measures_releases_rebuilds_then_publishes() -> None:
+def test_the_boot_step_measures_releases_rebuilds_then_publishes(monkeypatch) -> None:
+    group = CacheGroupSpec(
+        group_id="full_attention",
+        attn_kind="full_history",
+        rows_per_page=16,
+        entry_stride_tokens=1,
+        replayable=False,
+    )
+    probe_pool = make_mha_pool_for_groups((group,), device="cpu")
+    retained_view = probe_pool.get_key_buffer(0)
+    retained_shape = retained_view.shape
+    assert retained_view[0, 0, 0].item() == 0
+    assert retained_view.untyped_storage().nbytes() > 0
+
     order = []
+
+    def release_graphs():
+        assert retained_view.untyped_storage().nbytes() > 0
+        order.append(("release",))
+
     executor = SimpleNamespace(
         attn_backend="target backend",
         draft_attn_backend="draft backend",
-        release_graphs=lambda: order.append(("release",)),
-        release_cache_pool=lambda: order.append(("release pool",)),
+        token_to_kv_pool=probe_pool,
+        release_graphs=release_graphs,
         set_cache_pool=lambda target, draft: order.append(("adopt", target, draft)),
     )
-    built = SimpleNamespace(token_to_kv_pool="pool", draft_token_to_kv_pool="draft")
 
     def build_components(**kwargs):
         order.append(("build", kwargs))
-        return built
+        assert retained_view.untyped_storage().nbytes() == 0
+        assert retained_view.shape == retained_shape
+        # Scalar indexing checks the storage bounds before touching the data.
+        with pytest.raises(RuntimeError, match="out of bounds for storage of size 0"):
+            retained_view[0, 0, 0].item()
+        return SimpleNamespace(
+            token_to_kv_pool=make_mha_pool_for_groups((group,), device="cpu"),
+            draft_token_to_kv_pool="draft",
+        )
 
+    server_args = SimpleNamespace(device="cpu")
+    monkeypatch.setattr(
+        torch,
+        "get_device_module",
+        lambda _device: SimpleNamespace(
+            synchronize=lambda _gpu_id: None, empty_cache=lambda: None
+        ),
+    )
     with mock.patch.object(
         cudagraph_memory,
         "probe_cudagraph_memory",
@@ -636,17 +679,15 @@ def test_the_boot_step_measures_releases_rebuilds_then_publishes() -> None:
         rebuilt = reserve_and_rebind(
             executor,
             build_components,
-            "args",
+            server_args,
             3,
             profiled_cache_bytes=9000,
             startup_resident_bytes=500,
         )
-    assert rebuilt is built
 
     assert order == [
-        ("probe", "args", 3, 500),
+        ("probe", server_args, 3, 500),
         ("release",),
-        ("release pool",),
         (
             "build",
             dict(
@@ -657,67 +698,11 @@ def test_the_boot_step_measures_releases_rebuilds_then_publishes() -> None:
                 reuse_draft_backend="draft backend",
             ),
         ),
-        ("adopt", "pool", "draft"),
+        ("adopt", rebuilt.token_to_kv_pool, "draft"),
     ]
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="allocates a CUDA arena")
-def test_releasing_the_cache_pool_returns_the_probe_arena_bytes() -> None:
-    from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
-    from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
-    from tokenspeed.runtime.layers.attention.kv_cache.factory import (
-        create_cache_arena,
-        create_cache_pool,
-    )
-    from tokenspeed.runtime.layers.attention.kv_cache.recipes.setup import (
-        prepare_cache_setup,
-    )
-
-    layers = 2
-    spec = MHAConfig(
-        backend_name="mha",
-        num_attention_heads=8,
-        num_kv_heads=8,
-        head_dim=128,
-        attn_tp_size=1,
-    )
-    config = AttnConfig(
-        device="cuda",
-        dtype=torch.bfloat16,
-        kv_cache_dtype=torch.bfloat16,
-        kv_cache_quant_method="none",
-        context_len=4096,
-        max_bs=8,
-        max_resident_requests=8,
-        components=(spec,),
-    )
-    setup = prepare_cache_setup(
-        family="mha",
-        server_args=SimpleNamespace(max_total_tokens=4096, kv_offload_config=None),
-        model_config=SimpleNamespace(num_attention_layers=layers),
-        attn_config=config,
-        draft_model_config=None,
-        draft_attn_config=None,
-        cache_budget_bytes=config.cache_cell_size() * layers * 4096,
-        probe_batch_rows=None,
-        decode_input_tokens=1,
-        overlap_schedule_depth=0,
-    )
-    arena = create_cache_arena(setup.spec, device="cuda", enable_memory_saver=False)
-    pool = create_cache_pool(setup.spec, config, arena, num_layers=layers, rank=0)
-    torch.cuda.synchronize()
-    held = torch.cuda.memory_allocated()
-    arena_bytes = arena.buffer.untyped_storage().nbytes()
-    assert arena_bytes > 0
-
-    executor = ModelExecutor.__new__(ModelExecutor)
-    executor.token_to_kv_pool = pool
-    ModelExecutor.release_cache_pool(executor)
-
-    # The rebuild that follows is sized from a profile without this arena, so
-    # its bytes must be back with the allocator even while views remain.
-    assert arena.buffer.untyped_storage().nbytes() == 0
-    assert torch.cuda.memory_allocated() <= held - arena_bytes
+    serving_view = rebuilt.token_to_kv_pool.get_key_buffer(0)
+    serving_view.fill_(1)
+    assert (serving_view == 1).all()
 
 
 @pytest.mark.parametrize(

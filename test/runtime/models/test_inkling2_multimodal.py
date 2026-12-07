@@ -137,8 +137,6 @@ def _mm(
 ) -> MultimodalForwardContext:
     return MultimodalForwardContext(
         mm_inputs=[MultimodalInputs(mm_items=items)],
-        request_ids=["r0"],
-        request_pool_indices=[1],
         extend_prefix_lens=[prefix],
         extend_seq_lens=[count],
         max_encoder_tokens=32,

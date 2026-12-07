@@ -84,6 +84,72 @@ class CacheTransfer:
 
 
 @dataclass(frozen=True, slots=True)
+class PrefixLoadTelemetry:
+    """Immutable admission and operation identity supplied by the scheduler.
+
+    Attributes:
+        admission_id: Identity of the request admission, retained across retraction.
+        op_generation: Wrap generation of the scheduler operation ticket.
+        request_pool_index: Request slot captured when the prefix load was scheduled.
+        slot_generation: Allocation generation of that request-pool slot.
+    """
+
+    admission_id: int
+    op_generation: int
+    request_pool_index: int
+    slot_generation: int
+
+
+@dataclass(frozen=True, slots=True)
+class RestoreTelemetry:
+    """Scheduler-owned restore frontier and slot ownership at scheduling.
+
+    Attributes:
+        admission_id: Identity of the same request admission held before retraction.
+        op_generation: Wrap generation of the scheduler operation ticket.
+        previous_slot: Request slot whose state the retraction image captured.
+        previous_slot_generation: Allocation generation of previous_slot at retraction.
+        slot_generation: Allocation generation of the restore's new destination slot.
+        slot_previous_admission_id: Admission last bound to the destination slot,
+            or 0 when no prior admission is recorded.
+        restore_sequence: One-based restore scheduling sequence for this admission.
+        committed_tokens: Complete prompt plus accepted output tokens retained at
+            retraction, independent of client delivery.
+        computed_tokens: Computed prefix length at retraction: the prefill
+            window's end, or ``committed_tokens - 1`` while decoding.
+        prompt_tokens: Full submitted prompt length, including any uncomputed suffix.
+    """
+
+    admission_id: int
+    op_generation: int
+    previous_slot: int
+    previous_slot_generation: int
+    slot_generation: int
+    slot_previous_admission_id: int
+    restore_sequence: int
+    committed_tokens: int
+    computed_tokens: int
+    prompt_tokens: int
+
+
+@dataclass(frozen=True, slots=True)
+class PrefixLoadOp:
+    """One identified Host prefix load, with the original wire transfer rows.
+
+    Attributes:
+        op_id: The scheduler's ticket; the ACK carries it back.
+        request_id: The request loading its prefix.
+        telemetry: Frozen scheduler admission, operation, and slot identity.
+        transfers: Host L2 block to Device block rows, before local-owner translation.
+    """
+
+    op_id: int
+    request_id: str
+    telemetry: PrefixLoadTelemetry
+    transfers: tuple[CacheTransfer, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class SnapshotOp:
     """Store a retracted request's tail pages and slot state to the snapshot pool.
 
@@ -121,6 +187,8 @@ class RestoreOp:
         snapshot_slot: The arena row the store imaged into.
         transfers: Host block to Device block, both tiers.
         source_tier: ``transfers[i]`` reads ``source_tier[i]``'s buffer.
+        telemetry: Frozen scheduler restore context; None means this operation
+            carries no opt-in scheduler observation.
     """
 
     op_id: int
@@ -130,51 +198,4 @@ class RestoreOp:
     snapshot_slot: int
     transfers: tuple[CacheTransfer, ...]
     source_tier: tuple[HostTier, ...]
-
-
-# --- definitions restored from the pre-merge branch (D3-3) ---
-
-
-@dataclass(frozen=True, slots=True)
-class PrefetchRow:
-    """One Host page of a prefetch op: a prefix page's block of one group.
-
-    Attributes:
-        group_id: Cache group index, in the scheduler's group order.
-        host_page: Scheduler (virtual) block id of the Host L2 block the
-            scheduler allocated for the page.
-        content_hash: The prefix page's key; the L3 object name derives from
-            it.
-        page_offset: The key's page offset within the prefix.
-        page_index: The prefix page the row belongs to; rows come in
-            non-decreasing page order.
-    """
-
-    group_id: int
-    host_page: int
-    content_hash: str
-    page_offset: int
-    page_index: int
-
-
-@dataclass(frozen=True, slots=True)
-class PrefetchOp:
-    """Fill a waiting request's Host pages from L3 before its admission.
-
-    Attributes:
-        op_id: The scheduler's ticket; the ACK carries it back with the
-            pages landed.
-        request_id: The request waiting in ``Prefetching``.
-        first_page: The prefix page the fill starts at (the Host hit's end).
-        num_pages: The prefix pages the rows cover; ``landed_pages`` of the
-            ACK is the largest ``n <= num_pages`` whose rows all landed.
-        rows: The pages to fetch in prefix-page order (every group's rows of
-            a page before the next page's); a page may have no rows at all
-            (a sliding group's older pages), which lands trivially.
-    """
-
-    op_id: int
-    request_id: str
-    first_page: int
-    num_pages: int
-    rows: tuple[PrefetchRow, ...]
+    telemetry: RestoreTelemetry | None = None

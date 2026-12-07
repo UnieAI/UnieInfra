@@ -22,8 +22,6 @@
 config, its cache geometry and groups, the cache ops a plan carries and
 their acknowledgments, and the block tables a forward reads."""
 
-import os
-import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, NamedTuple
@@ -33,23 +31,20 @@ import torch
 from tokenspeed_engine.scheduler import (
     Cache,
     CacheGroupConfig,
-    ExecutionEvent,
-    ForwardEvent,
-    RequestSpec,
+    DiskConfig,
     SchedulerConfig,
+    SharedL2Config,
     StorageConfig,
 )
 
 from tokenspeed.runtime.cache.transfer.ops import (
     CacheTransfer,
     HostTier,
+    PrefixLoadOp,
+    PrefixLoadTelemetry,
     RestoreOp,
+    RestoreTelemetry,
     SnapshotOp,
-)
-from tokenspeed.runtime.execution.types import (
-    InputLogprobPlan,
-    NGramInputs,
-    RequestHistorySeeds,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
     require_positive_int,
@@ -59,19 +54,26 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.scheduler_bridge impor
     scheduler_role,
 )
 
-# The Host cache's ACKs, as the scheduler binds them: an L2 write-back or
-# load-back ticket, a retraction image's snapshot store, a restore. The data
-# plane reports them to the Rust control plane as ``(kind, op_id)`` payloads.
-_CACHE_EVENT_TYPES = {
-    "WriteBackDoneEvent": Cache.WriteBackDoneEvent,
-    "LoadBackDoneEvent": Cache.LoadBackDoneEvent,
-    "SnapshotDoneEvent": Cache.SnapshotDoneEvent,
-    "RestoreDoneEvent": Cache.RestoreDoneEvent,
-}
+# The data plane reports Host cache and state commit ACKs as ``(kind, op_id)``.
+_CACHE_EVENT_TYPES = frozenset(
+    {
+        "WriteBackDoneEvent",
+        "LoadBackDoneEvent",
+        "SnapshotDoneEvent",
+        "RestoreDoneEvent",
+        "StateCommitDoneEvent",
+    }
+)
 # make_config's host_write_policy names; ServerArgs validates the flag.
 _HOST_WRITE_POLICIES = {
     "write_through": SchedulerConfig.HostWritePolicy.WriteThrough,
     "write_back": SchedulerConfig.HostWritePolicy.WriteBack,
+}
+# make_config's decode_allocation_policy names; ServerArgs validates the flag
+# and SchedulerConfig::Validate the role it is given on.
+_DECODE_ALLOCATION_POLICIES = {
+    "early": SchedulerConfig.DecodeAllocationPolicy.Early,
+    "deferred": SchedulerConfig.DecodeAllocationPolicy.Deferred,
 }
 
 
@@ -122,15 +124,25 @@ def make_config(
     enable_l3_storage: bool,
     role: str,
     *,
+    prefix_cache_evict_policy: str,
+    evict_host_tail_checkpoints_first: bool,
+    prefix_cache_gds_prefill_cost: Sequence[float] | None,
+    prefix_cache_gds_disk_block_costs: Sequence[float],
     max_resident_requests: int,
     num_snapshot_pages: int,
     host_group_packing: Sequence[int],
     max_retracted_requests: int,
     storage_config: StorageConfig | None,
+    num_disk_pages: int,
+    disk_config: DiskConfig | None,
     host_write_policy: str,
     prefill_decode_interval: int,
     prefill_decode_min_interval: int,
+    max_consecutive_prefill_rounds: int,
+    prefill_interval_min_decoding: int,
+    decode_allocation_policy: str | None = None,
     debug_force_retraction_interval: int = 0,
+    debug_force_retraction_max_per_request: int | None = None,
     enable_kv_cache_events: bool = False,
     decode_input_tokens: int = 1,
     overlap_schedule_depth: int = 0,
@@ -138,6 +150,7 @@ def make_config(
     cache_groups: Sequence[CacheGroupConfig] | None = None,
     enable_mixed_prefill_decode: bool = False,
     enable_short_prefill_first: bool = False,
+    prefill_scheduling_policy: str | None = None,
     prefix_replay_tokens: int = 0,
     state_checkpoint_in_forward: bool = False,
     demote_superseded_state_checkpoints: bool = False,
@@ -146,14 +159,21 @@ def make_config(
     checkpoint_retention_requests: int | None = None,
     checkpoint_retention_leaf_distance: int | None = None,
     prefill_chunk_yield_tokens: int = 0,
+    shared_l2_config: SharedL2Config | None = None,
 ) -> SchedulerConfig:
     """Build the C++ scheduler's configuration.
 
     Args:
         num_device_pages: Device LCM blocks including the null page.
         max_scheduled_tokens: Per-step prefill token budget.
-        enable_short_prefill_first: Opt in to remaining-work ordering with
-            oldest-request protection; False preserves submission order.
+        enable_short_prefill_first: Legacy selector temporarily retained for
+            compatibility. New callers should select "short-prefill-first"
+            with prefill_scheduling_policy; existing callers should migrate.
+            With no explicit selection, False preserves submission order.
+        prefill_scheduling_policy: Explicit "fifo" or "short-prefill-first"
+            selection. None preserves enable_short_prefill_first and does not
+            require a scheduler wheel that supports the explicit selector.
+            Cannot be combined with enable_short_prefill_first=True.
         max_batch_size: Per-rank batch slots -- the most requests this rank
             runs at once (``--max-num-seqs`` over the attention-DP ranks).
         max_resident_requests: Per-rank requests that may own a request slot,
@@ -178,6 +198,10 @@ def make_config(
             A victim whose image does not fit the Host (L2 pins, pool, rows)
             is aborted by the scheduler instead of imaged.
         storage_config: Explicit asynchronous L3 budgets, or None without L3.
+        num_disk_pages: The Disk tier's LCM blocks including the null page;
+            0 without the tier (``docs/rfcs/0006-disk-tier.md``).
+        disk_config: The Disk tier's limits (``cache/disk.py``), present
+            exactly with the tier.
         host_write_policy: ``--kvstore-write-policy``: ``"write_through"``
             streams published entries to Host (at chunk ends, the prompt end
             and finish); ``"write_back"`` writes back what an admission or a
@@ -185,6 +209,8 @@ def make_config(
             refuses it where it cannot run). Required on every role; without a
             Host tier write_through has no effect, and the decode role's Host
             tier holds retraction images only.
+        evict_host_tail_checkpoints_first: With local LRU write-back, evict
+            dirty Host-only partial-page State checkpoints before other dirty entries.
         prefill_decode_interval: ``--prefill-decode-interval``: decode rounds
             owed to the running decodes after each round that schedules a
             prefill chunk, unless no decode can run, and the most rounds it
@@ -193,10 +219,31 @@ def make_config(
             decode rounds owed after each round that schedules a prefill
             chunk, unless no decode can run, even while an overdue prompt
             suspends the interval; 0 is off. Fused role only.
+        max_consecutive_prefill_rounds: ``--max-consecutive-prefill-rounds``:
+            with the interval, the most back-to-back prefill rounds that
+            hold a decode back while an overdue prompt suspends it; the round
+            that reaches it owes the decodes the whole interval again, and a
+            prompt's held-back count restarts whenever one of its chunks
+            runs. 0 keeps the unbounded suspension. Fused role only.
+        prefill_interval_min_decoding: ``--prefill-interval-min-decoding``:
+            a round owes the intervals' decode rounds only while at least
+            this many requests are ready to decode; below it,
+            max_consecutive_prefill_rounds back-to-back prefill rounds that
+            hold a decode back are still followed by one decode round. 0
+            always owes them. Fused role only.
+        decode_allocation_policy:
+            ``--disaggregation-decode-allocation-policy``, a prefill-role
+            setting and None on every other role: ``"early"``, which None is
+            on the prefill role, admits a prompt once its Decode destination
+            is allocated; ``"deferred"`` admits it without waiting for the
+            destination and holds only its KV transfer for it.
         debug_force_retraction_interval: ``--debug-force-retraction-interval``:
             0 is off; every ``|N|`` plans the scheduler retracts the oldest
             quiescent Decoding (``N > 0``) or Prefilling (``N < 0``) request
             without capacity pressure. A test knob, never set in serving.
+        debug_force_retraction_max_per_request: Optional positive bound on
+            successfully imaged forced retractions per admission. None preserves
+            unlimited forcing; capacity recovery does not consult this bound.
         enable_kv_cache_events: Publish KV cache events.
         decode_input_tokens: Verify width per decode step.
         overlap_schedule_depth: Dispatched-but-uncommitted plans allowed.
@@ -243,10 +290,21 @@ def make_config(
             ``--prefill-chunk-yield-tokens``: the most tokens a prefill chunk
             that cannot finish its prompt gives up, page-aligned, so that
             bootstrapped prompts waiting behind it that fit whole run in the
-            same forward. 0 is off; the prefill role only, at most half of
-            ``max_scheduled_tokens`` (``SchedulerConfig::Validate`` refuses
-            it elsewhere).
+            same forward. 0 is off: no chunk gives way; the prefill role only,
+            at most half of ``max_scheduled_tokens``
+            (``SchedulerConfig::Validate`` refuses it elsewhere). The prefill
+            role fills the budget a chunk leaves on its own whatever this
+            value (docs/design/scheduler.md section 1.1).
+        shared_l2_config: With a shared L2 pool as the Host tier
+            (``--shared-l2-config``), the scheduler's limits on its writes, a
+            ``SharedL2Config``: the Host pages are then the pool's proxy and
+            hold no bytes. None without a pool.
     """
+    if prefill_scheduling_policy is not None and enable_short_prefill_first:
+        raise ValueError(
+            "--prefill-scheduling-policy cannot be combined with "
+            "--enable-short-prefill-first; choose one prefill policy"
+        )
     if not 0 <= prefix_replay_tokens <= (1 << 31) - 1:
         raise ValueError(
             "prefix_replay_tokens must fit a non-negative int32; "
@@ -284,27 +342,40 @@ def make_config(
     cfg.host_group_packing = list(host_group_packing)
     cfg.max_retracted_requests = max_retracted_requests
     cfg.debug_force_retraction_interval = debug_force_retraction_interval
+    cfg.debug_force_retraction_max_per_request = debug_force_retraction_max_per_request
     cfg.storage_config = storage_config
     cfg.enable_l3_storage = enable_l3_storage
+    if (disk_config is not None) != (num_disk_pages > 1):
+        raise ValueError("disk_config is required exactly with a Disk tier")
+    cfg.num_disk_pages = num_disk_pages
+    cfg.disk_config = disk_config
     cfg.enable_kv_cache_events = enable_kv_cache_events
 
     cfg.role = scheduler_role(role)
+    if decode_allocation_policy is not None:
+        cfg.decode_allocation_policy = _DECODE_ALLOCATION_POLICIES[
+            decode_allocation_policy
+        ]
     cfg.decode_input_tokens = decode_input_tokens
     cfg.overlap_schedule_depth = overlap_schedule_depth
     cfg.disable_prefix_cache = disable_prefix_cache
     cfg.prefix_replay_tokens = prefix_replay_tokens
+    # Leave optional features at the binding's defaults on older engines.
+    # Explicit opt-ins still raise if the installed binding cannot support them.
     if state_checkpoint_in_forward:
-        # Set only when on: off is the binding's default, so the runtime keeps
-        # working with a scheduler wheel released before this field, where
-        # turning the option on raises AttributeError here instead of being
-        # ignored.
         cfg.state_checkpoint_in_forward = True
     if demote_superseded_state_checkpoints:
-        # Set only when on, as above.
         cfg.demote_superseded_state_checkpoints = True
     if drop_short_prompt_end_checkpoints:
-        # Likewise set only when on.
         cfg.drop_short_prompt_end_checkpoints = True
+    if prefix_cache_evict_policy != "lru":
+        cfg.prefix_cache_evict_policy = prefix_cache_evict_policy
+    if evict_host_tail_checkpoints_first:
+        cfg.evict_host_tail_checkpoints_first = True
+    if prefix_cache_gds_prefill_cost is not None:
+        cfg.prefix_cache_gds_prefill_cost = prefix_cache_gds_prefill_cost
+    if prefix_cache_gds_disk_block_costs:
+        cfg.prefix_cache_gds_disk_block_costs = list(prefix_cache_gds_disk_block_costs)
     if checkpoint_retention_requests is not None:
         # Set only when given, as above: an older scheduler wheel keeps its
         # plain LRU by default and refuses an explicit value.
@@ -314,6 +385,9 @@ def make_config(
     if prefill_chunk_yield_tokens:
         # Set only when on, for the same reason.
         cfg.prefill_chunk_yield_tokens = prefill_chunk_yield_tokens
+    if shared_l2_config is not None:
+        # Likewise set only with a pool.
+        cfg.shared_l2_config = shared_l2_config
     cfg.disable_l2_cache = disable_l2_cache
     cfg.host_write_policy = _HOST_WRITE_POLICIES[host_write_policy]
 
@@ -325,6 +399,20 @@ def make_config(
     if prefill_decode_min_interval:
         # Set only when on, for the same reason.
         cfg.prefill_decode_min_interval = prefill_decode_min_interval
+    if max_consecutive_prefill_rounds:
+        # Set only when on, for the same reason.
+        cfg.max_consecutive_prefill_rounds = max_consecutive_prefill_rounds
+    if prefill_interval_min_decoding:
+        # Set only when on, for the same reason.
+        cfg.prefill_interval_min_decoding = prefill_interval_min_decoding
+    if prefill_scheduling_policy is not None:
+        # Resolve only an explicit selection: older wheels keep their default
+        # and legacy flag behavior, but must reject an unsupported new choice.
+        policies = {
+            "fifo": SchedulerConfig.PrefillSchedulingPolicy.Fifo,
+            "short-prefill-first": SchedulerConfig.PrefillSchedulingPolicy.ShortPrefillFirst,
+        }
+        cfg.prefill_scheduling_policy = policies[prefill_scheduling_policy]
     if enable_short_prefill_first:
         # Older scheduler wheels retain FIFO and reject an explicit opt-in.
         cfg.enable_short_prefill_first = True
@@ -408,7 +496,7 @@ def resolve_dspark_prefix_replay_tokens(
     *,
     speculative_algorithm: str | None,
     enable_prefix_caching: bool,
-    enable_kvstore: bool,
+    has_host_tier: bool,
     disaggregation_mode: str,
     draft_model_path_use_base: bool,
     draft_model_config: Any | None,
@@ -420,7 +508,9 @@ def resolve_dspark_prefix_replay_tokens(
     are cache resident. Same-checkpoint DSpark configurations without that
     capability remain fail-closed. External generic DSpark configurations
     keep their existing scheduler behavior until they advertise an
-    equivalent contract.
+    equivalent contract. ``has_host_tier`` says whether the scheduler has a
+    Host tier: the local Host L2, or a shared L2 pool in its place
+    (``ServerArgs.has_host_tier``).
     """
 
     if speculative_algorithm != "DSPARK":
@@ -448,10 +538,10 @@ def resolve_dspark_prefix_replay_tokens(
         return 0
     # A drafter-private context cannot be restored from the host tier, with or
     # without prefix reuse.
-    if enable_kvstore:
+    if has_host_tier:
         raise ValueError(
-            "DSPARK captured-context replay does not support KVStore; "
-            "use --disable-kvstore."
+            "DSPARK captured-context replay does not support KVStore or a "
+            "shared L2 pool; use --disable-kvstore without --shared-l2-config."
         )
     if not enable_prefix_caching:
         return 0
@@ -467,7 +557,7 @@ def cache_event_to_payload(event) -> dict:
     """A cache ACK as the payload the host's data plane reports
     (``HostDataPlane.poll_cache_events``).
 
-    ``(kind, op_id)`` identifies a completed Host copy.
+    ``(kind, op_id)`` identifies a completed Host copy or state commit fence.
     """
     kind = type(event).__name__
     if kind not in _CACHE_EVENT_TYPES:
@@ -557,13 +647,14 @@ def snapshot_ops_from_wire(
 
 
 def restore_ops_from_wire(
-    op, *, request_admission: Callable[[str], int]
+    op, *, request_admission: Callable[[str], int], record_observations: bool = False
 ) -> list[RestoreOp]:
     """One ``RestoreOp`` per request of a ``Cache.RestoreOp`` batch."""
     rows = _check_batch_rows(
         op,
         _snapshot_batch_columns(op)
-        + (op.content_hashes, op.page_offsets, op.source_tiers),
+        + (op.content_hashes, op.page_offsets, op.source_tiers)
+        + ((op.telemetry,) if record_observations else ()),
     )
     ops = []
     for i in range(rows):
@@ -578,24 +669,95 @@ def restore_ops_from_wire(
         tiers = tuple(HostTier(int(tier)) for tier in op.source_tiers[i])
         if len(tiers) != len(transfers):
             raise ValueError(f"ragged cache operation {op.op_ids[i]}")
+        telemetry = None
+        if record_observations:
+            value = op.telemetry[i]
+            telemetry = RestoreTelemetry(
+                admission_id=int(value.admission_id),
+                op_generation=int(value.op_generation),
+                previous_slot=int(value.previous_slot),
+                previous_slot_generation=int(value.previous_slot_generation),
+                slot_generation=int(value.slot_generation),
+                slot_previous_admission_id=int(value.slot_previous_admission_id),
+                restore_sequence=int(value.restore_sequence),
+                committed_tokens=int(value.committed_tokens),
+                computed_tokens=int(value.computed_tokens),
+                prompt_tokens=int(value.prompt_tokens),
+            )
+            if telemetry.admission_id <= 0:
+                raise ValueError(
+                    "An observed restore requires a native admission identity"
+                )
         ops.append(
             RestoreOp(
                 op_id=int(op.op_ids[i]),
                 request_id=str(op.request_ids[i]),
-                admission_id=request_admission(str(op.request_ids[i])),
+                admission_id=(
+                    telemetry.admission_id
+                    if telemetry is not None
+                    else request_admission(str(op.request_ids[i]))
+                ),
                 request_pool_index=int(op.request_pool_indices[i]),
                 snapshot_slot=int(op.snapshot_slots[i]),
                 transfers=transfers,
                 source_tier=tiers,
+                telemetry=telemetry,
             )
         )
     return ops
 
 
+def prefix_load_ops_from_wire(op: Cache.LoadBackOp) -> list[PrefixLoadOp]:
+    """Freeze observed prefix-load identity with its actual operation rows."""
+    count = _check_batch_rows(
+        op,
+        (
+            op.op_ids,
+            op.request_ids,
+            op.telemetry,
+            op.group_ids,
+            op.src_pages,
+            op.dst_pages,
+            op.content_hashes,
+            op.page_offsets,
+        ),
+    )
+    result = []
+    for index in range(count):
+        value = op.telemetry[index]
+        telemetry = PrefixLoadTelemetry(
+            admission_id=int(value.admission_id),
+            op_generation=int(value.op_generation),
+            request_pool_index=int(value.request_pool_index),
+            slot_generation=int(value.slot_generation),
+        )
+        if telemetry.admission_id <= 0:
+            raise ValueError(
+                "An observed prefix load requires a native admission identity"
+            )
+        result.append(
+            PrefixLoadOp(
+                op_id=int(op.op_ids[index]),
+                request_id=str(op.request_ids[index]),
+                telemetry=telemetry,
+                transfers=_wire_transfers(
+                    int(op.op_ids[index]),
+                    op.group_ids[index],
+                    op.src_pages[index],
+                    op.dst_pages[index],
+                    op.content_hashes[index],
+                    op.page_offsets[index],
+                ),
+            )
+        )
+    return result
+
+
 def is_device_cache_op(operation) -> bool:
     """Whether an adapted operation belongs to the GPU copy executor."""
     return isinstance(
-        operation, (Cache.WriteBackOp, Cache.LoadBackOp, SnapshotOp, RestoreOp)
+        operation,
+        (Cache.WriteBackOp, Cache.LoadBackOp, PrefixLoadOp, SnapshotOp, RestoreOp),
     )
 
 
@@ -606,34 +768,48 @@ class CacheOperations(NamedTuple):
     storage I/O and Device copies; tickets and completions express dependencies.
     """
 
-    device: tuple[Cache.WriteBackOp | Cache.LoadBackOp | SnapshotOp | RestoreOp, ...]
+    device: tuple[
+        Cache.WriteBackOp | Cache.LoadBackOp | PrefixLoadOp | SnapshotOp | RestoreOp,
+        ...,
+    ]
     storage: tuple[
         Cache.StorageQueryOp
         | Cache.StorageGetOp
         | Cache.StoragePutOp
-        | Cache.StorageCancelOp,
+        | Cache.StorageCancelOp
+        | Cache.DiskOp,
         ...,
     ]
 
 
 def cache_ops_from_plan(
-    execution_plan, *, request_admission: Callable[[str], int]
+    execution_plan,
+    *,
+    request_admission: Callable[[str], int],
+    record_observations: bool = False,
 ) -> CacheOperations:
     """Read and validate every cache op once before any owner submits work.
 
     L2 wire batches pass through; snapshot/restore batches become per-request
-    operations. Host-only QUERY/GET/PUT/Cancel descriptors go to the storage
-    tuple: the engine host's L3 executor runs them. Unknown kinds fail the
-    whole conversion without partial submission.
+    operations. Host-only QUERY/GET/PUT/Cancel descriptors and Disk
+    operations go to the storage tuple: the engine host's L3 and Disk
+    executors run them. A shared L2 pool's write, release and touch ops are
+    left out: the engine host's loop reads them from the plan and hands them
+    to the pool's client. Unknown kinds fail the whole conversion without
+    partial submission.
 
     ``request_admission`` resolves each snapshot/restore request while the
     plan is adapted. The resulting op holds the identity, never a late lookup
-    of an external ID that another admission could reuse.
+    of an external ID that another admission could reuse. Opt-in
+    ``record_observations`` instead requires native immutable restore/prefix
+    telemetry; it never recovers that identity from a later request lookup.
     """
     device: list = []
     storage: list = []
     for op in execution_plan.cache:
-        if isinstance(op, (Cache.WriteBackOp, Cache.LoadBackOp)):
+        if isinstance(op, Cache.LoadBackOp) and record_observations:
+            device.extend(prefix_load_ops_from_wire(op))
+        elif isinstance(op, (Cache.WriteBackOp, Cache.LoadBackOp)):
             device.append(op)
         elif isinstance(op, Cache.SnapshotOp):
             device.extend(
@@ -641,7 +817,11 @@ def cache_ops_from_plan(
             )
         elif isinstance(op, Cache.RestoreOp):
             device.extend(
-                restore_ops_from_wire(op, request_admission=request_admission)
+                restore_ops_from_wire(
+                    op,
+                    request_admission=request_admission,
+                    record_observations=record_observations,
+                )
             )
         elif isinstance(
             op,
@@ -650,9 +830,21 @@ def cache_ops_from_plan(
                 Cache.StorageGetOp,
                 Cache.StoragePutOp,
                 Cache.StorageCancelOp,
+                Cache.DiskOp,
             ),
         ):
             storage.append(op)
+        elif isinstance(
+            op,
+            (
+                Cache.SharedL2ReleaseOp,
+                Cache.SharedL2WriteOp,
+                Cache.SharedL2TouchOp,
+            ),
+        ):
+            # The engine host's loop hands a plan's shared L2 ops to the
+            # pool's client.
+            continue
         else:
             raise TypeError(f"unsupported cache op kind: {type(op).__name__}")
     return CacheOperations(tuple(device), tuple(storage))
@@ -706,10 +898,12 @@ def packed_block_tables_from_forward_op(
     page indices, null hole = 0 preserved, ragged-row padding -1. No
     base-offset companion -- the cache path never compacts.
 
-    All groups ride ONE H2D copy and one kernel rebuilds them into ONE device
-    storage; the returned per-group views share it, which is the
-    precondition of the routers' one-launch fill of every group
-    (``GroupTableStacks.fill``). Per-group uploads would fail its
+    On NPU, upload the absolute pinned host tables directly for both extends
+    and decodes so neither path launches the Ascend compact-row expansion
+    kernel. Otherwise all groups ride one compact H2D copy and one kernel
+    rebuilds them into one device storage; the returned per-group views share
+    it, which is the precondition of the routers' one-launch fill of every
+    group (``GroupTableStacks.fill``). Per-group uploads would fail its
     same-storage check and fall back to one launch per group. The copy
     carries the scheduler's compact row windows (``block_table_windows``)
     and their absolute spans (``block_table_spans``). The expansion fills
@@ -882,6 +1076,55 @@ def packed_block_tables_from_forward_op(
             out_cpu[key] = torch.empty((rows, 0), dtype=torch.int32)
     if not packable:
         return PackedBlockTables(out, out_cpu)
+    pin_memory = device.type in ("cuda", "npu")
+    if device.type == "npu":
+        staged = _stage_packed_tables(packable, total, pin_memory=pin_memory)
+        # Upload the complete pinned host tables directly on Ascend to
+        # avoid _expand_block_table_rows_kernel on both prefill and decode.
+        packed = staged.to(device, non_blocking=True)
+    else:
+        packed = _expand_packed_windows(packable, total, device, pin_memory)
+        if host_tables:
+            staged = _stage_packed_tables(packable, total, pin_memory=pin_memory)
+    if host_tables:
+        for key, arr, columns, offset, _ in packable:
+            shape = (arr.shape[0], columns)
+            size = shape[0] * shape[1]
+            out_cpu[key] = staged[offset : offset + size].view(shape)
+    for key, arr, columns, offset, _ in packable:
+        shape = (arr.shape[0], columns)
+        size = shape[0] * shape[1]
+        out[key] = packed[offset : offset + size].view(shape)
+    return PackedBlockTables(out, out_cpu)
+
+
+def _stage_packed_tables(packable, total: int, *, pin_memory: bool) -> torch.Tensor:
+    staged = torch.empty(total, dtype=torch.int32, pin_memory=pin_memory)
+    staged_np = staged.numpy()
+    for _, arr, columns, offset, first in packable:
+        rows, width = arr.shape
+        shape = (rows, columns)
+        size = rows * columns
+        host = staged_np[offset : offset + size].reshape(shape)
+        if width == columns:
+            np.copyto(host, arr)
+        elif rows == 1:
+            start = int(first[0])
+            host[:, :start] = 0
+            host[:, start : start + width] = arr
+            host[:, start + width :] = -1
+        else:
+            # Write each slice once, including long null prefixes, without
+            # broadcasting a table-sized temporary on the decode thread.
+            for destination, source, start_raw in zip(host, arr, first, strict=True):
+                start = int(start_raw)
+                destination[:start] = 0
+                destination[start : start + width] = source
+                destination[start + width :] = -1
+    return staged
+
+
+def _expand_packed_windows(packable, total, device, pin_memory):
     from tokenspeed_kernel.ops.metadata import (
         BLOCK_TABLE_ROW_FIELDS,
         expand_block_table_rows,
@@ -893,7 +1136,6 @@ def packed_block_tables_from_forward_op(
     # Fresh pinned stages per step (event-fenced; reuse races overlap).
     # arr is a read-only zero-copy view over the C++ buffer; np.copyto
     # reads it into our own writable pinned tensors (never writes back).
-    pin_memory = device.type in ("cuda", "npu")
     upload = torch.empty(fields + num_values, dtype=torch.int32, pin_memory=pin_memory)
     upload_np = upload.numpy()
     row_fields = upload_np[:fields].reshape(num_rows, BLOCK_TABLE_ROW_FIELDS)
@@ -917,27 +1159,7 @@ def packed_block_tables_from_forward_op(
     expand_block_table_rows(
         upload[:fields].view(num_rows, BLOCK_TABLE_ROW_FIELDS), upload[fields:], packed
     )
-    for key, arr, columns, offset, _ in packable:
-        shape = (arr.shape[0], columns)
-        size = shape[0] * shape[1]
-        out[key] = packed[offset : offset + size].view(shape)
-    if host_tables:
-        staged = torch.empty(total, dtype=torch.int32, pin_memory=pin_memory)
-        staged_np = staged.numpy()
-        for key, arr, columns, offset, first in packable:
-            rows, width = arr.shape
-            shape = (rows, columns)
-            size = shape[0] * shape[1]
-            host = staged_np[offset : offset + size].reshape(shape)
-            if width == shape[1]:
-                np.copyto(host, arr)
-            else:
-                for row, start in enumerate(first):
-                    host[row, :start] = 0
-                    host[row, start : start + width] = arr[row]
-                    host[row, start + width :] = -1
-            out_cpu[key] = staged[offset : offset + size].view(shape)
-    return PackedBlockTables(out, out_cpu)
+    return packed
 
 
 def _classify_param(name: str) -> str:
@@ -1018,14 +1240,17 @@ def log_gpu_memory_summary(
     kv_pool=None,
     draft_kv_pool=None,
     device: str = "cuda",
+    *,
+    host_backed_parameter_ids: set[int],
 ) -> None:
     """Log a per-rank accelerator memory breakdown after cache allocation.
 
     Weight groups are summed from the model's parameters and buffers (deduped
-    by storage pointer). A draft model (speculative decoding) is summed
-    separately into its own row. KV cache, graph allocations, and non-torch
-    allocations are derived from the selected device's allocator and driver
-    views. Best-effort: never raises into startup.
+    by storage pointer). host_backed_parameter_ids identifies parameters
+    backed by host memory, including CUDA views into mapped host-NUMA tables.
+    The draft model is summed separately. KV cache, graph allocations, and
+    non-torch allocations are derived from the selected device's allocator
+    and driver views. Best-effort: never raises into startup.
     """
     try:
         GB = 1024**3
@@ -1040,14 +1265,24 @@ def log_gpu_memory_summary(
         }
         seen: set[int] = set()
 
+        vmm_bytes = 0
+
         def _accumulate(name, tensor, sink):
+            nonlocal vmm_bytes
             if tensor is None or tensor.device.type != device_type:
+                return
+            if id(tensor) in host_backed_parameter_ids:
                 return
             ptr = tensor.data_ptr()
             if ptr in seen:
                 return
             seen.add(ptr)
-            sink[_classify_param(name)] += tensor.numel() * tensor.element_size()
+            physical_bytes = getattr(tensor, "engram_vmm_bytes", None)
+            if physical_bytes is None:
+                sink[_classify_param(name)] += tensor.numel() * tensor.element_size()
+            else:
+                sink[_classify_param(name)] += physical_bytes
+                vmm_bytes += physical_bytes
 
         for n, p in model.named_parameters():
             _accumulate(n, p, groups)
@@ -1081,10 +1316,10 @@ def log_gpu_memory_summary(
         # Allocated beyond the classified target+draft weights and the KV pool is
         # activations + captured-graph private pools; non-torch is
         # context/NCCL/DeepEP.
-        activations_and_graphs = max(
-            0.0, allocated - weights_total - draft_gb - kv_cache_gb
-        )
-        non_torch = max(0.0, device_used - reserved)
+        vmm_gb = vmm_bytes / GB
+        torch_weights = weights_total + draft_gb - vmm_gb
+        activations_and_graphs = max(0.0, allocated - torch_weights - kv_cache_gb)
+        non_torch = max(0.0, device_used - reserved - vmm_gb)
 
         rows = [
             ("Attention weights", groups["attention_weights"] / GB),
@@ -1122,386 +1357,3 @@ def log_gpu_memory_summary(
         logger.info("\n".join(lines))
     except Exception:
         logger.warning("Failed to log GPU memory summary", exc_info=True)
-
-
-# --- definitions restored from the pre-merge branch (D3-3) ---
-
-_TRUTHY_ENV_VALUES = {"1", "true", "yes", "on"}
-
-
-def ngram_inputs_for_forward(
-    forward_op, rid_to_state: Mapping, context_len: int
-) -> NGramInputs | None:
-    """Snapshot one bounded seed window per request, including empty prefills.
-
-    Each row is [current, prev1..3] at the extend prefix or the newest committed
-    decode token. Prompt/output lists contain physical IDs, unlike the unpadded
-    detokenizer prompt. The executor uses these immutable windows to seed/reset
-    its accepted input tail; ongoing decode and proposed predecessors stay on
-    the device, even when an entire verify result awaits its host commit.
-    """
-    if context_len == 0:
-        return None
-    tokens, positions = [], []
-    num_extends = forward_op.num_extends()
-    for i, rid in enumerate(forward_op.request_ids):
-        state = rid_to_state[rid]
-        prompt, output = state.prompt_input_ids, state.output_ids
-        prompt_len = len(prompt)
-        total = prompt_len + len(output)
-        length = forward_op.input_lengths[i]
-        if i < num_extends:
-            start = forward_op.extend_prefix_lens[i]
-            if start < 0 or start + length > total:
-                raise ValueError(f"N-gram prefill exceeds physical tokens for {rid}")
-        else:
-            start = total - 1
-            if start < 0:
-                raise ValueError(f"N-gram decode requires physical tokens for {rid}")
-        tokens.append(
-            tuple(
-                (
-                    -1
-                    if p < 0 or p >= total
-                    else prompt[p] if p < prompt_len else output[p - prompt_len]
-                )
-                for p in range(start, start - context_len - 1, -1)
-            )
-        )
-        positions.append(start)
-    return NGramInputs(tokens=tuple(tokens), positions=tuple(positions))
-
-
-def input_logprob_plan_for_forward(
-    forward_op, rid_to_state: Mapping
-) -> InputLogprobPlan | None:
-    """Name the prompt rows of this forward whose next-token logprob is wanted.
-
-    An extend row ``i`` feeds prompt positions ``[extend_prefix_lens[i],
-    extend_prefix_lens[i] + input_lengths[i])`` (bounded replay re-feeds the
-    leading rows; they never reach ``logprob_start_len`` because the admission
-    probe is capped there). The request wants position ``p`` when
-    ``logprob_start_len <= p < input_length - 1``: the last prompt position
-    predicts the first generated token, which is the output logprob's job.
-    Positions past the prompt and requests that already finalized their
-    prompt logprobs contribute nothing.
-    The plan is one triple per extend slot; the targets (each row's next
-    prompt token) are read on the device from the scheduler's shifted input
-    ids, which cover the chunk boundary, so nothing per row crosses here.
-
-    The plan's ``top_k`` is the largest ``top_logprobs_num`` among the
-    planned slots: every gathered row returns that many alternatives, and the
-    commit path keeps each request's own count.
-
-    Returns:
-        The plan, or None when no row of the batch needs a prompt logprob.
-    """
-    num_extends = forward_op.num_extends()
-    if num_extends <= 0:
-        return None
-    row_starts: list[int] = []
-    counts: list[int] = []
-    position_starts: list[int] = []
-    top_k = 0
-    row_offset = 0
-    for i in range(num_extends):
-        state = rid_to_state[forward_op.request_ids[i]]
-        chunk_start = forward_op.extend_prefix_lens[i]
-        chunk_len = forward_op.input_lengths[i]
-        lo = max(chunk_start, state.logprob_start_len)
-        hi = min(chunk_start + chunk_len, state.input_length - 1)
-        if (
-            not state.wants_input_logprobs
-            or state.input_token_logprobs_val is not None
-            or lo >= hi
-        ):
-            row_starts.append(0)
-            counts.append(0)
-            position_starts.append(0)
-        else:
-            row_starts.append(row_offset + lo - chunk_start)
-            counts.append(hi - lo)
-            position_starts.append(lo)
-            top_k = max(top_k, state.top_logprobs_num)
-        row_offset += chunk_len
-    if not any(counts):
-        return None
-    return InputLogprobPlan(
-        row_starts=tuple(row_starts),
-        counts=tuple(counts),
-        position_starts=tuple(position_starts),
-        top_k=top_k,
-    )
-
-
-def sampled_top_k_for_forward(forward_op, rid_to_state: Mapping) -> int:
-    """How many alternatives this forward's prefill samples are reported with.
-
-    The largest ``top_logprobs_num`` among the extend slots of requests that
-    return logprobs; 0 when none asks, which leaves the forward as it was.
-    The ingress takes a top-k request only when each of its tokens is sampled
-    in a prefill (``max_new_tokens <= 1``), so decode rows never need one.
-    """
-    num_extends = forward_op.num_extends()
-    if num_extends == 0:
-        return 0
-    # One read: each read of the binding's ``request_ids`` builds a new list.
-    request_ids = forward_op.request_ids
-    top_k = 0
-    for i in range(num_extends):
-        state = rid_to_state.get(request_ids[i])
-        if state is not None and state.return_logprob:
-            top_k = max(top_k, state.top_logprobs_num)
-    return top_k
-
-
-class RequestHistoryRows:
-    """Which request's committed tokens each executor history row holds.
-
-    Every forward appends its inputs to its slot's row at the committed
-    frontier, so a row holds request ``rid``'s tokens from position 0 once
-    rid has started there at position 0 or been seeded there, until another
-    request runs in the slot. That ownership decides when a forward must
-    seed its committed prefix: a prefix-cache hit, a slot handoff, a
-    retracted request's restore into another slot (its history row is
-    token-derived and not part of its image), or a PD decode landing, whose
-    first local forward is a decode over a remotely prefilled prompt. Later
-    chunks of one prefill and ordinary decode steps never reseed.
-
-    Ownership is recorded per admission — the request's state object, held
-    weakly — not per request id: clients may reuse a finished request's id,
-    and a later request landing in the same slot must not inherit the row.
-    A restored request keeps its state object but lands in a new slot, so
-    the row ownership check reseeds it there.
-
-    Call :meth:`seeds_for_forward` exactly once per forward the executor
-    runs, in dispatch order (the executor runs forwards in that order).
-    """
-
-    def __init__(self) -> None:
-        self._owners: dict[int, weakref.ref] = {}
-
-    def seeds_for_forward(
-        self, forward_op, rid_to_state: Mapping
-    ) -> RequestHistorySeeds | None:
-        """Record the batch's slot ownership; snapshot the prefixes it needs.
-
-        Prompt/output lists hold physical IDs. A decode's input is the
-        request's newest token, so its row must already hold every token
-        before it. Returns None when no row in the batch needs a seed.
-        """
-        slots: list[int] = []
-        prefix_lengths: list[int] = []
-        tokens: list[tuple[int, ...]] = []
-        num_extends = forward_op.num_extends()
-        for i, rid in enumerate(forward_op.request_ids):
-            slot = int(forward_op.request_pool_indices[i])
-            state = rid_to_state[rid]
-            owner = self._owners.get(slot)
-            held = owner is not None and owner() is state
-            self._owners[slot] = weakref.ref(state)
-            prompt, output = state.prompt_input_ids, state.output_ids
-            total = len(prompt) + len(output)
-            boundary = (
-                int(forward_op.extend_prefix_lens[i]) if i < num_extends else total - 1
-            )
-            if boundary <= 0 or held:
-                continue
-            if boundary > total:
-                raise ValueError(
-                    f"Request history prefix {boundary} exceeds the physical "
-                    f"tokens of {rid}"
-                )
-            if boundary <= len(prompt):
-                prefix = tuple(prompt[:boundary])
-            else:
-                prefix = tuple(prompt) + tuple(output[: boundary - len(prompt)])
-            slots.append(slot)
-            prefix_lengths.append(boundary)
-            tokens.append(prefix)
-        if not slots:
-            return None
-        return RequestHistorySeeds(
-            slots=tuple(slots),
-            prefix_lengths=tuple(prefix_lengths),
-            tokens=tuple(tokens),
-        )
-
-
-# "No bound" for RequestSpec.max_cached_prefix_tokens (the C++ default).
-UNBOUNDED_CACHED_PREFIX_TOKENS = 2**31 - 1
-
-
-def make_spec(
-    rid: str,
-    tokens: list[int],
-    *,
-    max_cached_prefix_tokens: int,
-    max_new_tokens: int = 0,
-) -> RequestSpec:
-    """Build the C++ scheduler's admission record for one request.
-
-    Args:
-        rid: Request id.
-        tokens: Prompt token ids.
-        max_cached_prefix_tokens: Longest prompt prefix the admission probe may
-            claim from the prefix cache. ``UNBOUNDED_CACHED_PREFIX_TOKENS``
-            keeps the ordinary rule; a request returning prompt logprobs from
-            position ``s`` passes ``s`` so those positions are recomputed.
-        max_new_tokens: Declared generation budget (0 = undeclared).
-    """
-    spec = RequestSpec()
-    spec.request_id = rid
-    spec.tokens = tokens
-    spec.max_new_tokens = max_new_tokens
-    spec.max_cached_prefix_tokens = max_cached_prefix_tokens
-    return spec
-
-
-def make_extend_result_event(
-    request_id: str,
-    tokens: Sequence[int] = (),
-    spec_candidate_ids: Sequence[int] | None = None,
-) -> "ForwardEvent.ExtendResult":
-    fe = ForwardEvent.ExtendResult()
-    fe.request_id = request_id
-    fe.tokens = list(tokens)
-    if spec_candidate_ids:
-        # P-side final chunk: the drafter candidates ride to the scheduler so
-        # its remote-decode operation is self-contained.
-        fe.spec_candidate_ids = list(spec_candidate_ids)
-    return fe
-
-
-def make_finish_event(request_id: str) -> "ForwardEvent.Finish":
-    fe = ForwardEvent.Finish()
-    fe.request_id = request_id
-    return fe
-
-
-def make_abort_event(request_id: str) -> "ForwardEvent.Abort":
-    """Finish without caching: AbortEvent skips the single-table-tree insert and
-    never enters Draining, so no host-KV writeback (target or draft) is
-    issued. Used for numerically-corrupted requests whose KV must not be
-    reused.
-    """
-    fe = ForwardEvent.Abort()
-    fe.request_id = request_id
-    return fe
-
-
-def make_update_reserve_tokens_event(request_id: str, new_reserve_num_tokens: int):
-    fe = ForwardEvent.UpdateReserveNumTokens()
-    fe.request_id = request_id
-    fe.reserve_num_tokens_in_next_schedule_event = new_reserve_num_tokens
-    return fe
-
-
-def scheduler_pd_lifecycle(scheduler):
-    """Return a query for the PD request lifecycle counts.
-
-    ``(bootstrapping, prefilling, remote_prefilling, decoding, pd_pinned)``
-    -- five state counts over the request table, bound to the scheduler once
-    so the batch logger reads them only when it emits a line.
-
-    Args:
-        scheduler: The engine's C++ scheduler.
-    """
-
-    def lifecycle() -> tuple[int, int, int, int, int]:
-        return (
-            scheduler.bootstrapping_size(),
-            scheduler.prefilling_size(),
-            scheduler.remote_prefilling_size(),
-            scheduler.decoding_size(),
-            scheduler.pd_transfer_size(),
-        )
-
-    return lifecycle
-
-
-def scheduler_cache_group_pages(scheduler):
-    """Return a ``group_id -> (total, available)`` page-count query.
-
-    Two counter reads, bound to the scheduler once, so the batch logger holds
-    a query rather than a reference to the loop that owns the scheduler.
-
-    Args:
-        scheduler: The engine's C++ scheduler.
-
-    Returns:
-        A callable taking a cache-group id and returning its total and
-        available page counts.
-    """
-
-    def pages(group_id: str) -> tuple[int, int]:
-        return (
-            scheduler.cache_group_total_pages(group_id),
-            scheduler.cache_group_available_pages(group_id),
-        )
-
-    return pages
-
-
-def advance_scheduler(scheduler, events: list) -> None:
-    """Feed completion events (forward results or cache-op results) back into
-    the C++ scheduler. The ONLY caller of ``scheduler.advance``.
-
-    Design principle: this is only invoked explicitly and directly from the
-    ``EventLoop.event_loop`` body — never from helpers. Helpers RETURN their
-    events; the loop applies them, so every scheduler state change is visible
-    by reading the loop alone.
-    """
-    ec = ExecutionEvent()
-    for event in events:
-        ec.add_event(event)
-    # nanobind calls emit no Python-tracer or Kineto events, so without this
-    # annotation the C++ time is an unlabeled gap in the profiler timeline.
-    with torch.profiler.record_function("scheduler.advance"):
-        scheduler.advance(ec)
-
-
-def cache_event_from_payload(payload: dict):
-    kind = payload["kind"]
-    if kind not in _CACHE_EVENT_TYPES:
-        raise ValueError(f"Unsupported cache event type: {kind}")
-    if kind == "LoadBackDoneEvent":
-        return _CACHE_EVENT_TYPES[kind](int(payload["op_id"]))
-    if kind == "PrefetchDoneEvent":
-        return _CACHE_EVENT_TYPES[kind](
-            int(payload["op_id"]), int(payload["landed_pages"])
-        )
-    event = _CACHE_EVENT_TYPES[kind]()
-    event.op_id = int(payload["op_id"])
-    return event
-
-
-def cache_event_key(payload: dict) -> tuple[str, int]:
-    return payload["kind"], int(payload["op_id"])
-
-
-def pop_common_cache_event_payloads(
-    pending_payloads_by_rank: Sequence[Sequence[dict]],
-) -> list[dict]:
-    if not pending_payloads_by_rank:
-        return []
-
-    rank_maps = []
-    common_keys = None
-    for payloads in pending_payloads_by_rank:
-        rank_map = {cache_event_key(payload): payload for payload in payloads}
-        rank_maps.append(rank_map)
-        rank_keys = set(rank_map)
-        common_keys = rank_keys if common_keys is None else common_keys & rank_keys
-        if not common_keys:
-            return []
-
-    ready_payloads = []
-    for key in sorted(common_keys, key=lambda item: (item[1], item[0])):
-        ready_payloads.append(dict(rank_maps[0][key]))
-    return ready_payloads
-
-
-def cache_sync_debug_enabled() -> bool:
-    value = os.getenv("TS_DEBUG_CACHE_SYNC", "")
-    return value.strip().lower() in _TRUTHY_ENV_VALUES

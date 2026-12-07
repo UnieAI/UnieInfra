@@ -91,9 +91,6 @@ def test_fresh_prefill_warmup_also_runs_the_cached_extend(monkeypatch, window):
     backend = mha.MHAAttnBackend(config, spec, kernel_page_size=PAGE)
     # Solutions that attend fresh rows directly report "postwrite".
     monkeypatch.setattr(backend, "plan", lambda **kwargs: {"extend_mode": "postwrite"})
-    monkeypatch.setattr(
-        backend, "_plan_for_layer", lambda layer, sinks: {"extend_mode": "postwrite"}
-    )
     extends = []
     monkeypatch.setattr(mha, "mha_prefill", _prefill_cpu)
     monkeypatch.setattr(

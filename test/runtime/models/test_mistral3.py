@@ -22,7 +22,7 @@ import math
 
 import torch
 
-from tokenspeed.runtime.layers.rotary_embedding import _yarn_get_mscale
+from tokenspeed.runtime.layers.rotary_embedding import yarn_get_mscale
 from tokenspeed.runtime.models.mistral3 import (
     Mistral3ForConditionalGeneration,
     hf_yarn_rope_scaling,
@@ -88,5 +88,5 @@ def test_yarn_attention_factor_matches_hf():
         },
     ):
         out = hf_yarn_rope_scaling(p)
-        got = _yarn_get_mscale(p["factor"]) * out["attn_factor"]
+        got = yarn_get_mscale(p["factor"]) * out["attn_factor"]
         assert math.isclose(got, _hf_attention_factor(p), rel_tol=1e-9)

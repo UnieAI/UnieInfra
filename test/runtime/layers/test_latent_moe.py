@@ -111,6 +111,7 @@ class _TopK(nn.Module):
 
 class _Experts(nn.Module):
     hidden_size = 2
+    supports_out = True
 
     def forward(
         self,
@@ -118,15 +119,15 @@ class _Experts(nn.Module):
         topk_output: StandardTopKOutput,
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
+        out: torch.Tensor | None,
     ) -> torch.Tensor:
         assert topk_output.topk_ids.shape == (hidden_states.shape[0], 1)
         assert num_global_tokens == hidden_states.shape[0]
         assert max_num_tokens_per_gpu == hidden_states.shape[0]
         result = hidden_states + 1
-        output = getattr(self, "_situ_output_buffer", None)
-        if output is not None:
-            output.copy_(result)
-            return output
+        if out is not None:
+            out.copy_(result)
+            return out
         return result
 
 
@@ -291,6 +292,39 @@ def test_kimi3_moe_execution_policy_honours_a_forced_marlin_backend() -> None:
     assert not plan.use_native
 
 
+def test_kimi3_moe_execution_policy_honours_a_forced_cutedsl_backend() -> None:
+    """Asked for FlashInfer's CuTe DSL experts, the plan routes to them alone."""
+    with mock.patch.object(
+        latent_module, "native_latent_moe_available", return_value=False
+    ):
+        plan = Kimi3MoEExecutionPlan.build(
+            _plan_mapping(), MoeBackend.FLASHINFER_CUTEDSL, alt_stream=None
+        )
+
+    assert plan.use_cutedsl
+    assert not plan.use_trtllm
+    assert not plan.use_marlin
+    assert not plan.use_native
+    assert not plan.owns_ep_communication
+
+
+def test_kimi3_moe_execution_policy_honours_a_forced_cake_backend() -> None:
+    """Asked for FlashInfer's Cake experts, the plan routes to them alone."""
+    with mock.patch.object(
+        latent_module, "native_latent_moe_available", return_value=False
+    ):
+        plan = Kimi3MoEExecutionPlan.build(
+            _plan_mapping(), MoeBackend.FLASHINFER_CAKE, alt_stream=None
+        )
+
+    assert plan.use_cake
+    assert not plan.use_cutedsl
+    assert not plan.use_trtllm
+    assert not plan.use_marlin
+    assert not plan.use_native
+    assert not plan.owns_ep_communication
+
+
 def test_kimi3_moe_execution_policy_takes_marlin_when_its_probe_says_yes() -> None:
     """The probe decides AUTO, and the contraction shard's gate rides on it."""
     with (
@@ -448,82 +482,6 @@ def test_latent_moe_acquires_shared_and_routed_outputs(
     expected = routed + hidden_states * 4 + 5
     torch.testing.assert_close(actual, expected)
     assert len(acquisitions) == 1
-
-
-class _OwnOutputExperts(_Experts):
-    """Experts whose kernel returns its own tensor, ignoring the destination."""
-
-    def forward(
-        self, hidden_states, topk_output, num_global_tokens, max_num_tokens_per_gpu
-    ):
-        return hidden_states + 1
-
-
-class _OwnOutputShared(_Shared):
-    def forward(self, hidden_states, down_out=None):
-        return hidden_states * 4
-
-
-def test_latent_moe_joint_reduce_lands_partials_returned_out_of_place(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def acquire_outputs(shapes, like, group):
-        return tuple(like.new_full(shape, -100.0) for shape in shapes)
-
-    def reduce_outputs(outputs, group):
-        return outputs[0] + 5, outputs[1] * 2
-
-    monkeypatch.setattr(latent_module, "acquire_all_reduce_outputs", acquire_outputs)
-    monkeypatch.setattr(latent_module, "all_reduce", reduce_outputs)
-
-    layer = _layer(
-        experts=_OwnOutputExperts(),
-        routed_norm=_Norm(),
-        shared_experts=_OwnOutputShared(),
-        joint_reduce=True,
-        expert_parallel_group=(0,),
-    )
-    hidden_states = torch.arange(12, dtype=torch.float32).view(3, 4)
-
-    actual = layer(hidden_states)
-
-    latent = (hidden_states[:, :2] + 1) * 2 + 3
-    routed = torch.cat((latent, torch.zeros_like(latent)), dim=-1)
-    expected = routed + hidden_states * 4 + 5
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-def test_latent_moe_keeps_shared_experts_serial_under_stream_capture() -> None:
-    packed_calls = []
-
-    def input_projections(hidden_states, shared_out):
-        packed_calls.append(torch.cuda.is_current_stream_capturing())
-        return hidden_states[:, :2].float(), hidden_states[:, :2], hidden_states * 4
-
-    layer = _layer(
-        routed_norm=_Norm(),
-        shared_experts=_Shared(),
-        shared_expert_stream=torch.cuda.Stream(),
-        input_projections=input_projections,
-    )
-    static = torch.zeros(3, 4, device="cuda")
-    # Eager forwards may overlap the shared experts on the auxiliary stream.
-    eager_out = layer(static)
-    assert packed_calls == []
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        captured_out = layer(static)
-    # The captured forward ran serially through the packed projections.
-    assert packed_calls == [True]
-    del eager_out
-
-    hidden_states = torch.arange(12, dtype=torch.float32, device="cuda").view(3, 4)
-    static.copy_(hidden_states)
-    graph.replay()
-    torch.cuda.synchronize()
-    torch.testing.assert_close(captured_out, layer(hidden_states), rtol=0, atol=0)
 
 
 def test_latent_moe_can_return_separate_residual_components() -> None:

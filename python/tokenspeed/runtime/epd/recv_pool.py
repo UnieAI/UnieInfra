@@ -49,7 +49,9 @@ def is_epd_receive_node(server_args: ServerArgs, is_multimodal_active: bool) -> 
 
 
 def recv_pool_geometry() -> tuple[int, int]:
-    """The receive pool's (slot count, slot MB); (0, 0) when the env disables it."""
+    """The receive pool's (slot count, slot MB); (0, 0) when the env disables
+    it. The slots bound the items in flight, not a request's item count: one
+    returns to the pool as soon as its rows were copied out."""
     n_slots = envs.TOKENSPEED_EPD_RECV_POOL_SLOTS.get()
     slot_mb = envs.TOKENSPEED_EPD_RECV_POOL_SLOT_MB.get()
     if n_slots <= 0 or slot_mb <= 0:
@@ -75,15 +77,3 @@ def recv_pool_bytes(server_args: ServerArgs, is_multimodal_active: bool) -> int:
         return 0
     n_slots, slot_mb = recv_pool_geometry()
     return n_slots * (slot_mb << 20)
-
-
-# --- definitions restored from the pre-merge branch (D3-3) ---
-
-
-def is_epd_prefill_node(server_args: ServerArgs, is_multimodal_active: bool) -> bool:
-    """Only the embedding stage receives encoder payloads and owns their pool."""
-    return (
-        server_args.disaggregation_mode == "prefill"
-        and is_multimodal_active
-        and server_args.mapping.is_first_pp_rank
-    )

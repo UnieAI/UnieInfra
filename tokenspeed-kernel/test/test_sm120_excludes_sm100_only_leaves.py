@@ -51,8 +51,6 @@ from tokenspeed_kernel.thirdparty.deepgemm import (
 _SM100_ONLY_SOLUTIONS = {
     ("attention", "dsa_decode"): {"flashinfer_trtllm", "flashmla"},
     ("attention", "dsa_prefill"): {"flashinfer_trtllm", "flashmla"},
-    ("attention", "dsv4_decode"): {"flashmla"},
-    ("attention", "dsv4_prefill"): {"flashmla"},
     ("attention", "mla_decode_with_kvcache"): {"tokenspeed_mla"},
     ("transform", "hadamard_transform"): {"fast_hadamard_transform"},
 }
@@ -252,27 +250,6 @@ _DSA = {
     "logit_cap": False,
     "return_lse": False,
 }
-_DSV4_PREFILL = {
-    "num_q_heads": 64,
-    "head_dim": 512,
-    "selected_width": 640,
-    "cache_layout": "dense_workspace",
-    "metadata_dtypes": frozenset({torch.int32}),
-    "sinks": True,
-}
-_DSV4_DECODE = {
-    "num_tokens": 32,
-    "num_q_heads": 16,
-    "head_dim": 512,
-    "swa_selected_width": 128,
-    "extra_selected_width": 512,
-    "cache_layout": "fp8_swa_page_planar",
-    "has_extra_segment": True,
-    "metadata_dtypes": frozenset({torch.int32}),
-    "return_lse": False,
-    "sinks": True,
-    "topk_layout": "global_slots",
-}
 _HADAMARD = {"last_dim": 128, "contiguous": True}
 _DSV41_PACKED_INDEX = {
     "index_heads": 32,
@@ -306,22 +283,6 @@ _SM120_LEAVES = [
         _MLA_DECODE,
         f"{_DSA_CORE}_mla_mma_decode_with_kvcache",
         "tokenspeed_mla_decode_with_kvcache",
-    ),
-    (
-        "attention",
-        "dsv4_prefill",
-        ("q", "kv"),
-        _DSV4_PREFILL,
-        f"{_DSA_CORE}_dsv4_mma_prefill",
-        "flashmla_dsv4_prefill",
-    ),
-    (
-        "attention",
-        "dsv4_decode",
-        ("q", "swa_kv_cache"),
-        _DSV4_DECODE,
-        f"{_DSA_CORE}_dsv4_mma_decode",
-        "flashmla_dsv4_decode",
     ),
     (
         "attention",

@@ -27,6 +27,7 @@ Registered kernel numerics and graph execution require separate GPU tests.
 
 import os
 import sys
+from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups
 from types import SimpleNamespace
 
 import pytest
@@ -40,13 +41,12 @@ from tokenspeed.runtime.execution.input_buffer import InputBuffers
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 from tokenspeed.runtime.layers.attention.backends.paged import mha
-from tokenspeed.runtime.layers.attention.backends.paged.cache_group_geometry import (
-    CacheGroupGeometry,
-)
 from tokenspeed.runtime.layers.attention.backends.paged.router import CacheGroupRouter
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
@@ -108,7 +108,7 @@ def _init(backend, *, lengths, queries, prefixes, mode, tables=None):
 @pytest.mark.parametrize("width,block_draft", [(1, False), (16, False), (16, True)])
 @pytest.mark.parametrize("queries,prefixes", [([1], [0]), ([63, 65], [0, 512])])
 @pytest.mark.parametrize("decodes", [1, 2, 4, 8])
-def test_mixed_metadata_splits_the_extend_prefix_from_the_decode_suffix(
+def test_mixed_metadata_covers_every_query_and_preserves_request_order(
     width, block_draft, queries, prefixes, decodes
 ):
     backend = _backend(width=width, is_draft=block_draft, block_decode=block_draft)
@@ -120,27 +120,22 @@ def test_mixed_metadata_splits_the_extend_prefix_from_the_decode_suffix(
         prefixes=prefixes,
         mode=ForwardMode.MIXED,
     )
-    num_extends = len(queries)
+    expected_queries = queries + [width] * decodes
     expected_cu = [0]
     expected_kv_cu = [0]
-    for q, length in zip(queries, lengths):
+    for q, length in zip(expected_queries, lengths):
         expected_cu.append(expected_cu[-1] + q)
         expected_kv_cu.append(expected_kv_cu[-1] + length)
-    # The extend metadata covers the leading prefill requests only; the decode
-    # requests that follow keep their own paged view, one query row each.
-    assert metadata.extend_seq_lens.tolist() == queries
-    assert metadata.extend_seq_lens_cpu == queries
+    assert metadata.extend_seq_lens.tolist() == expected_queries
+    assert metadata.extend_seq_lens_cpu == expected_queries
     assert metadata.cu_extend_seq_lens.tolist() == expected_cu
     assert metadata.cu_extend_seq_lens_cpu == expected_cu
     assert metadata.cu_seqlens_kv.tolist() == expected_kv_cu
-    assert metadata.extend_prefix_lens.tolist() == prefixes
-    assert metadata.seq_lens.tolist() == lengths[:num_extends]
-    assert metadata.max_extend_seq_len == max(queries)
+    assert metadata.extend_prefix_lens.tolist() == prefixes + [513] * decodes
+    assert metadata.seq_lens.tolist() == lengths
+    assert metadata.max_extend_seq_len == max(expected_queries)
     assert metadata.is_mixed
-    assert metadata.page_table.shape[0] == num_extends
-    decode = backend.mixed_decode_metadata
-    assert decode.seq_lens.tolist() == lengths[num_extends:]
-    assert decode.page_table.shape[0] == decodes
+    assert metadata.page_table.shape[0] == len(lengths)
 
 
 def test_round_transitions_keep_decode_storage_and_old_extend_metadata_independent():
@@ -154,7 +149,6 @@ def test_round_transitions_keep_decode_storage_and_old_extend_metadata_independe
         prefixes=[0],
         mode=ForwardMode.MIXED,
     )
-    assert backend.mixed_decode_metadata.seq_lens.tolist() == [529]
     backend.refresh_decode_metadata(
         2,
         2,
@@ -173,10 +167,8 @@ def test_round_transitions_keep_decode_storage_and_old_extend_metadata_independe
     assert second.cu_extend_seq_lens_cpu == [0, 1]
     assert second.extend_prefix_lens.tolist() == [65]
     assert not second.is_mixed
-    assert first.cu_extend_seq_lens_cpu == [0, 65]
-    assert first.extend_prefix_lens.tolist() == [0]
-    # A later extend round leaves no mixed decode view behind.
-    assert backend.mixed_decode_metadata is None
+    assert first.cu_extend_seq_lens_cpu == [0, 65, 81]
+    assert first.extend_prefix_lens.tolist() == [0, 513]
     assert backend.forward_decode_metadata.seq_lens.tolist() == [530, 66]
 
 
@@ -187,24 +179,24 @@ def test_router_refreshes_both_real_leaves_and_padded_writes_across_mixed_rounds
         gid: _backend(width=width, page_size=size) for gid, size in groups.items()
     }
     router = CacheGroupRouter(
-        None,
+        lambda gid, grain: leaves[gid],
         is_draft=False,
         spec_num_tokens=width,
         device="cpu",
         consumed_group_ids=None,
     )
-    router.bind(
-        CacheGroupGeometry(
-            granularities={gid: 16 for gid in groups},
-            attn_kinds={
-                "full_attention": "full_history",
-                "sliding_attention": "sliding",
-            },
-            full_history_group_id="full_attention",
-            row_geometry={gid: (16, 1) for gid in groups},
-            windows={"full_attention": None, "sliding_attention": 512},
-        ),
-        leaves,
+    router.set_cache_pool(
+        make_mha_pool_for_groups(
+            (
+                CacheGroupSpec(
+                    "full_attention", "full_history", 16, 1, replayable=False
+                ),
+                CacheGroupSpec(
+                    "sliding_attention", "sliding_window", 16, 1, 512, replayable=False
+                ),
+            ),
+            device="cpu",
+        )
     )
     bucket = 64
     router.init_cuda_graph_state(4, max_extend_tokens=bucket)
@@ -269,23 +261,21 @@ def test_router_refreshes_both_real_leaves_and_padded_writes_across_mixed_rounds
         )
         all_queries = queries + [width] * (bs - num_extends)
         cumulative_queries = [0]
-        for count in queries:
+        for count in all_queries:
             cumulative_queries.append(cumulative_queries[-1] + count)
         for gid, page_size in groups.items():
             metadata = leaves[gid].forward_extend_metadata
             assert metadata.is_mixed
-            decode = leaves[gid].mixed_decode_metadata
-            assert metadata.seq_lens.tolist() == lengths[:num_extends]
-            assert decode.seq_lens.tolist() == lengths[num_extends:]
-            assert metadata.extend_seq_lens.tolist() == queries
-            assert metadata.extend_seq_lens_cpu == queries
+            assert metadata.seq_lens.tolist() == lengths
+            assert metadata.extend_seq_lens.tolist() == all_queries
+            assert metadata.extend_seq_lens_cpu == all_queries
             assert metadata.cu_extend_seq_lens.tolist() == cumulative_queries
             assert metadata.cu_extend_seq_lens_cpu == cumulative_queries
-            assert metadata.extend_prefix_lens.tolist() == prefixes
+            assert metadata.extend_prefix_lens.tolist() == prefixes + [
+                length - width for length in lengths[num_extends:]
+            ]
             ratio = 16 // page_size
-            expected_tables = torch.zeros(
-                (bs, metadata.page_table.shape[1]), dtype=torch.int32
-            )
+            expected_tables = torch.zeros_like(metadata.page_table)
             for request, blocks in enumerate(tables[gid].tolist()):
                 expanded = [
                     block * ratio + offset
@@ -295,8 +285,7 @@ def test_router_refreshes_both_real_leaves_and_padded_writes_across_mixed_rounds
                 expected_tables[request, : len(expanded)] = torch.tensor(
                     expanded, dtype=torch.int32
                 )
-            assert torch.equal(metadata.page_table, expected_tables[:num_extends])
-            assert torch.equal(decode.page_table, expected_tables[num_extends:])
+            assert torch.equal(metadata.page_table, expected_tables)
             # Resolve directly from scheduler block IDs, independently of
             # kernel-page expansion. Both groups must preserve slot identity.
             expected_prefill, expected_decode = [], []
@@ -351,12 +340,13 @@ def _stop_before_weights(*args, **kwargs):
 def _block_runtime():
     """Real metadata owners; omit only GPU execution and learned weights."""
     groups = ("full_attention", "sliding_attention", "draft_attention")
-    geometry = CacheGroupGeometry(
-        granularities=dict.fromkeys(groups, 16),
-        attn_kinds=dict(zip(groups, ("full_history", "sliding", "sliding"))),
-        full_history_group_id=groups[0],
-        row_geometry=dict.fromkeys(groups, (16, 1)),
-        windows=dict(zip(groups, (None, 512, 4096))),
+    pool = make_mha_pool_for_groups(
+        (
+            CacheGroupSpec(groups[0], "full_history", 16, 1, replayable=False),
+            CacheGroupSpec(groups[1], "sliding_window", 16, 1, 512, replayable=False),
+            CacheGroupSpec(groups[2], "sliding_window", 16, 1, 4096, replayable=False),
+        ),
+        device="cpu",
     )
     leaves = {
         gid: _backend(
@@ -370,13 +360,13 @@ def _block_runtime():
     routers = []
     for is_draft, selected in ((False, groups[:2]), (True, groups[2:])):
         router = CacheGroupRouter(
-            None,
+            lambda gid, grain: leaves[gid],
             is_draft=is_draft,
             spec_num_tokens=16,
             device="cpu",
             consumed_group_ids=selected,
         )
-        router.bind(geometry, {gid: leaves[gid] for gid in selected})
+        router.set_cache_pool(pool)
         router.init_cuda_graph_state(4, max_extend_tokens=64)
         routers.append(router)
     layers = {}
@@ -402,7 +392,7 @@ def _block_runtime():
     drafter.runtime_states = RuntimeStates(16, 32, 32, 16, device="cpu")
     drafter.draft_seq_lens_buf = torch.zeros(4, dtype=torch.int32)
     drafter.context_starts_buf = torch.zeros(4, dtype=torch.int64)
-    drafter.context_locs_buf = torch.zeros(4 * 16, dtype=torch.int32)
+    drafter.context_locs_buf = torch.zeros(4 * 16, dtype=torch.int64)
     drafter.draft_block_end_lens_buf = torch.zeros(4, dtype=torch.int32)
     drafter.block_ids_buf = torch.ones((4, 16), dtype=torch.int32)
     drafter.block_positions_buf = torch.zeros((4, 16), dtype=torch.int64)
@@ -415,6 +405,10 @@ def _block_runtime():
     # wire_target's choice for a one-rank layout: the lookup is the input.
     drafter._first_layer_input = "full"
     runner = ForwardStepRunner.__new__(ForwardStepRunner)
+    runner.memory_saver_adapter = TorchMemorySaverAdapter.create(
+        enable=False, device="cpu"
+    )
+    runner.dp_local_graph = False
     runner.attn_backend, runner.draft_attn_backend = routers
     runner.drafter = drafter
     runner.max_tokens_per_req = 16
@@ -486,9 +480,8 @@ def test_block_draft_mixed_to_decode_refreshes_all_owners_and_reordered_slots(
             5 if gid == "draft_attention" else 6,
             1,
         )
-        assert leaf.forward_extend_metadata.extend_seq_lens.tolist() == [3]
-        assert leaf.forward_extend_metadata.extend_prefix_lens.tolist() == [16]
-        assert leaf.mixed_decode_metadata.seq_lens.tolist() == [48, 80]
+        assert leaf.forward_extend_metadata.extend_seq_lens.tolist() == [3, 16, 16]
+        assert leaf.forward_extend_metadata.extend_prefix_lens.tolist() == [16, 32, 64]
     target = runner.attn_backend
     for gid in target.group_ids:
         padded = target.padded_write_locations(layers[gid], ForwardMode.MIXED, 64)
@@ -587,8 +580,10 @@ def test_block_draft_mixed_to_decode_refreshes_all_owners_and_reordered_slots(
         if for_graph_replay:
             # Select the in-graph metadata branch without constructing a GPU
             # stream or graph. The outer CPU test runner denies initialization.
-            capture.setattr(torch.cuda, "is_available", lambda: True)
-            capture.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+            capture.setattr(
+                "tokenspeed.runtime.execution.drafter.dflash.is_current_stream_capturing",
+                lambda device: True,
+            )
         drafter._update_draft_prefix_lengths(decode_ctx, next_accepts)
         assert (
             drafter.draft_seq_lens_buf[:block_bs].tolist() == block_prefixes[:block_bs]
@@ -685,19 +680,45 @@ def _cached_attention_cpu(
     return torch.stack(outputs).to(q.dtype)
 
 
-@pytest.mark.parametrize("window", [-1, 2])
-@pytest.mark.parametrize("heads", [(12, 2, 1), (48, 8, 8)])
-def test_mixed_forward_keeps_decode_history_and_drops_only_padding(
-    monkeypatch, window, heads
+def _decode_attention_cpu(
+    q,
+    k_cache,
+    v_cache,
+    page_table,
+    cache_seqlens,
+    *,
+    window_left,
+    block_draft,
+    **kwargs
 ):
-    # A mixed round runs one query per decode request.
-    width = 1
+    """CPU stand-in for single-token decode attention, using its public ABI."""
+    assert not block_draft and kwargs["max_seqlen_q"] == 1
+    return _cached_attention_cpu(
+        q=q,
+        cu_seqlens_q=torch.arange(q.shape[0] + 1),
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        window_left=window_left,
+    )
+
+
+@pytest.mark.parametrize("window", [-1, 2])
+@pytest.mark.parametrize("width", [1, 16])
+@pytest.mark.parametrize("heads", [(12, 2, 1), (48, 8, 8)])
+# A plan may send a mixed batch's single-token decode rows to decode attention.
+@pytest.mark.parametrize("mixed_decode", [False, True])
+def test_mixed_forward_keeps_decode_history_and_drops_only_padding(
+    monkeypatch, window, width, heads, mixed_decode
+):
     backend = _backend(width=width, heads=heads)
     # Some registry solutions can prefer fresh-prefill without cache. Mixed
     # decode rows must still consume their history even when prefills are fresh.
-    monkeypatch.setattr(backend, "plan", lambda **kwargs: {"extend_mode": "postwrite"})
+    plan = {"extend_mode": "postwrite", "mixed_decode": mixed_decode}
+    monkeypatch.setattr(backend, "plan", lambda **kwargs: plan)
     monkeypatch.setattr(mha, "mha_extend_with_kvcache", _cached_attention_cpu)
-    monkeypatch.setattr(mha, "mha_decode_with_kvcache", _cached_decode_cpu)
+    monkeypatch.setattr(mha, "mha_decode_with_kvcache", _decode_attention_cpu)
     layer = PagedAttention(
         backend.tp_q_head_num,
         128,
@@ -766,9 +787,6 @@ def test_cached_extend_bounds_keys_by_the_longest_request(monkeypatch, mode):
     # context limit when decode lengths live only on the device (mixed).
     backend = _backend(width=4)
     monkeypatch.setattr(backend, "plan", lambda **kwargs: {"extend_mode": "prewrite"})
-    monkeypatch.setattr(
-        backend, "_plan_for_layer", lambda layer, sinks: {"extend_mode": "prewrite"}
-    )
     monkeypatch.setattr(mha, "mha_extend_with_kvcache", _cached_attention_cpu)
     layer = PagedAttention(
         backend.tp_q_head_num,
@@ -800,11 +818,6 @@ def test_cached_extend_bounds_keys_by_the_longest_request(monkeypatch, mode):
         tables=tables,
     )
     assert metadata.max_seqlen_k == expected_bound
-    if mode == ForwardMode.MIXED:
-        # A mixed round's decode rows attend through the paged decode kernel,
-        # which needs a GPU; test_mixed_forward_keeps_decode_history_and_drops_only_padding
-        # covers that forward with a CPU stand-in.
-        return
     query = torch.randn(
         (sum(query_lengths), backend.tp_q_head_num, 128), generator=generator
     ).to(torch.bfloat16)
@@ -835,9 +848,11 @@ def test_cached_extend_bounds_keys_by_the_longest_request(monkeypatch, mode):
     torch.testing.assert_close(output, torch.cat(expected).flatten(1), rtol=0, atol=0)
 
 
-def _cached_decode_cpu(*, q, **kwargs):
+def _cached_decode_cpu(*, q, uniform_row_groups, **kwargs):
     # Block drafting expands each request to sixteen one-query metadata rows,
-    # all seeing the same complete block (non-causal within the block).
+    # all seeing the same complete block (non-causal within the block), and
+    # tells the decode op that each request's sixteen rows share their row.
+    assert uniform_row_groups == 16
     return _cached_attention_cpu(
         q=q, cu_seqlens_q=torch.arange(q.shape[0] + 1), **kwargs
     )

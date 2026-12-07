@@ -86,6 +86,7 @@ __all__ = [
     "trtllm_allreduce_fusion",
     "trtllm_create_ipc_workspace_for_all_reduce_fusion",
     "trtllm_workspace_all_gather",
+    "trtllm_workspace_all_gather_serves",
     "trtllm_workspace_allreduce",
     "group_spans_nodes",
     "armed_workspace_hidden_dim",
@@ -108,6 +109,7 @@ allgather_dual_rmsnorm = error_fn
 allreduce_residual_rmsnorm = error_fn
 allreduce_sandwich_rmsnorm = error_fn
 trtllm_workspace_all_gather = error_fn
+trtllm_workspace_all_gather_serves = error_fn
 trtllm_workspace_allreduce = error_fn
 armed_workspace_hidden_dim = error_fn
 ensure_workspace_initialized = error_fn
@@ -133,6 +135,7 @@ if current_platform().is_nvidia:
         ReduceScatterFusionPattern,
         _ar_should_use_oneshot,
         _load_trtllm_comm_module,
+        mnnvl_allgather_serves,
         trtllm_allgather_fusion,
         trtllm_allreduce_fusion,
         trtllm_create_ipc_workspace_for_all_reduce_fusion,
@@ -1166,6 +1169,23 @@ if current_platform().is_nvidia:
             _mark_captured(manager, mnnvl)
         return gathered
 
+    def trtllm_workspace_all_gather_serves(
+        input_tensor: torch.Tensor,
+        group: dist.ProcessGroup,
+    ) -> bool:
+        """Whether ``trtllm_workspace_all_gather`` gathers rows of this shape.
+
+        Args:
+            input_tensor: ``[T, W]`` rows of this rank.
+            group: process group whose armed workspace to use.
+
+        Returns:
+            True when the group's mnnvl workspace serves the shape; it depends
+            on the shape only, so every rank of the group decides alike.
+        """
+        mnnvl = _manager_for_group(group).mnnvl_workspace
+        return mnnvl is not None and mnnvl_allgather_serves(input_tensor, mnnvl)
+
     def allreduce_residual_rmsnorm(
         input_tensor: torch.Tensor,
         residual: torch.Tensor,
@@ -2029,11 +2049,11 @@ if current_platform().is_nvidia:
                 world_rank=self.group.rank(),
                 hidden_dim=self.kernel_hidden,
                 workspace_ptrs=self.workspace,
-                trigger_completion_at_end=False,
+                trigger_completion_at_end=True,
                 num_token_current_rank=local.shape[0],
                 allgather_out=out.view(-1, self.kernel_hidden),
                 num_token_all_group=self.tp_size * local.shape[0],
-                launch_with_pdl=False,
+                launch_with_pdl=pdl_enabled(),
                 pattern_code=0,
                 use_oneshot=self.oneshot,
                 fp32_acc=False,
@@ -2142,6 +2162,7 @@ if current_platform().is_nvidia:
             state.group.rank(),
             state.tp_size,
             state.num_blocks,
+            pdl_enabled(),
         )
         return values, scales
 
@@ -2278,11 +2299,11 @@ if current_platform().is_nvidia:
             token_num=state.tp_size * rows,
             hidden_dim=state.hidden,
             workspace_ptrs=state.workspace,
-            trigger_completion_at_end=False,
+            trigger_completion_at_end=True,
             fp32_acc=True,
             num_token_current_rank=rows,
             pattern_code=0,
-            launch_with_pdl=False,
+            launch_with_pdl=pdl_enabled(),
             use_oneshot=True,
             reducescatter_out=out,
             add_in=None,

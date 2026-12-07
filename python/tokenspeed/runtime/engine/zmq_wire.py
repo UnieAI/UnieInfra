@@ -197,6 +197,8 @@ class WireEngineCoreReadyResponse(msgspec.Struct):
     spatial_merge_size: int | None = None
     image_token_id: int | None = None
     video_token_id: int | None = None
+    # Effective target output vocabulary, after revision/config overrides.
+    output_vocab_size: int | None = None
 
 
 _ENC = msgspec.msgpack.Encoder()
@@ -367,8 +369,15 @@ def engine_ready_response(
             None for the other roles.
     """
     host, port = bootstrap if bootstrap is not None else (None, None)
+    # The frontend keeps at most request_window requests on this engine group.
+    # A decode engine's extra slots, per attention-DP rank, also hold requests
+    # whose KV is still landing, so its window includes them.
+    request_window = server_args.max_num_seqs
+    if server_args.disaggregation_mode == "decode":
+        request_window += server_args.disaggregation_decode_extra_slots * dp_size
     return WireEngineCoreReadyResponse(
         max_model_len=model_config.context_len,
+        output_vocab_size=model_config.vocab_size,
         num_gpu_blocks=geometry.num_device_pages,
         prefix_granularity=geometry.prefix_granularity,
         dtype=wire_dtype(model_config.dtype),
@@ -379,11 +388,11 @@ def engine_ready_response(
         tensor_parallel_size=attn_tp_size,
         decode_context_parallel_size=server_args.kv_parallel_size,
         data_parallel_rank=dp_rank,
-        max_num_seqs=server_args.max_num_seqs,
+        max_num_seqs=request_window,
         # chunked_prefill_size=-1 means "disabled"; the wire field is a
         # non-negative integer for the frontend, so clamp to 0 (= no cap).
         max_num_batched_tokens=max(0, server_args.chunked_prefill_size),
-        instance_id=server_args.canonical_served_model_name,
+        instance_id=server_args.served_model_name or server_args.model,
         kv_cache_size_tokens=kv_cache_size_tokens,
         disaggregation_mode=server_args.disaggregation_mode,
         bootstrap_host=host,
@@ -410,46 +419,9 @@ def encode_ready_response(
         dtype=wire_dtype(dtype),
         multimodal_encoder_dtype=wire_dtype(dtype),
         vllm_version=f"tokenspeed-{_tokenspeed_version()}",
-        instance_id=server_args.canonical_served_model_name,
+        instance_id=server_args.served_model_name or server_args.model,
         disaggregation_mode="encode",
         bootstrap_host=host,
         bootstrap_port=port,
         **_model_facts(hf_config),
     )
-
-
-# --- definitions restored from the pre-merge branch (D3-3) ---
-
-
-class WireReadyMessage(msgspec.Struct):
-    """Engine -> frontend handshake status frame (``status`` = HELLO | READY)."""
-
-    status: str | None = None
-    local: bool | None = None
-    headless: bool | None = None
-    parallel_config_hash: str | None = None
-
-
-class WireHandshakeAddresses(msgspec.Struct):
-    """Frontend-owned data-plane addresses delivered to the engine in INIT."""
-
-    inputs: list[str] = []
-    outputs: list[str] = []
-    coordinator_input: str | None = None
-    coordinator_output: str | None = None
-    frontend_stats_publish_address: str | None = None
-
-
-class WireHandshakeInitMessage(msgspec.Struct):
-    """Frontend -> engine INIT payload (sent in reply to HELLO)."""
-
-    addresses: WireHandshakeAddresses
-    # Opaque to the engine; decoded loosely so unknown keys are ignored.
-    parallel_config: dict = {}
-
-
-_DEC_INIT = msgspec.msgpack.Decoder(WireHandshakeInitMessage)
-
-
-def decode_init(payload: bytes) -> WireHandshakeInitMessage:
-    return _DEC_INIT.decode(payload)

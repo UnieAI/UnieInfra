@@ -25,7 +25,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from enum import Enum, auto
 from typing import Any
 
@@ -297,20 +297,34 @@ class MultimodalForwardContext:
     """
 
     mm_inputs: list[MultimodalInputs | None]
-    # The batch's request ids and request-pool slots, in batch order (the
-    # same lists ``mm_inputs`` is aligned with). Host values, so a model can
-    # key per-slot state by request without reading a device tensor.
-    request_ids: list[str]
-    request_pool_indices: list[int]
     extend_prefix_lens: list[int]
     extend_seq_lens: list[int]
     # The forward token bound, which caps each encoder call; a larger item runs alone.
     max_encoder_tokens: int
+    # The batch's request ids and request-pool slots, in batch order (the
+    # same lists ``mm_inputs`` is aligned with). Host values, so a model can
+    # key per-slot state by request without reading a device tensor. None
+    # where the caller builds a context for a model that keeps no such state.
+    request_ids: list[str] | None = None
+    request_pool_indices: list[int] | None = None
     # The batch's admission ids, aligned with ``request_ids``: the immutable
     # identity of each admission, which a model keys per-slot state by (a
     # request id may be reused; see ``SlotStateExporter``). None only where
     # the caller builds a context for a model that keeps no such state.
     admission_ids: list[int] | None = None
+    # The EPD publisher verifies the source and transfers its rebuild proof
+    # when a model projects received codes into the embeddings later chunks read.
+    on_embedding_replaced: Callable[[MultimodalDataItem, torch.Tensor], None] | None = (
+        None
+    )
+
+    def replace_received_encoding(
+        self, item: MultimodalDataItem, encoded: torch.Tensor
+    ) -> None:
+        """Install a model projection of this item's received tensor."""
+        if self.on_embedding_replaced is not None:
+            self.on_embedding_replaced(item, encoded)
+        item.encoded = encoded
 
     def has_inputs(self) -> bool:
         return bool(self.mm_inputs and any(x is not None for x in self.mm_inputs))
@@ -344,7 +358,7 @@ def multimodal_context_for_forward(
     forward_op,
     rid_to_state,
     max_encoder_tokens: int,
-    admission_ids: Sequence[int],
+    admission_ids: Sequence[int] | None = None,
 ):
     """Assemble the batch's :class:`MultimodalForwardContext` from per-request
     state.
@@ -391,9 +405,13 @@ def multimodal_context_for_forward(
     return MultimodalForwardContext(
         mm_inputs=mm_inputs,
         request_ids=list(forward_op.request_ids),
-        request_pool_indices=list(forward_op.request_pool_indices),
+        request_pool_indices=(
+            None
+            if getattr(forward_op, "request_pool_indices", None) is None
+            else list(forward_op.request_pool_indices)
+        ),
         extend_prefix_lens=list(forward_op.extend_prefix_lens),
         extend_seq_lens=list(forward_op.input_lengths[:num_extends]),
         max_encoder_tokens=max_encoder_tokens,
-        admission_ids=list(admission_ids),
+        admission_ids=None if admission_ids is None else list(admission_ids),
     )

@@ -23,9 +23,10 @@
 A round proposes block position k from the hoisted base logits of position
 k-1 plus the Markov bias of the token proposed at k-1. Each rank packs its
 vocab shard's best logit and token id into one int64 per row, so a single
-all-gather of those words lets every rank, in the next round's launch, decode
-the winner that the walk then conditions on. The words order by BF16 logit,
-then by lower token id, as the reference's first-index max does.
+all-gather of those words, or an all-reduce MAX of them, lets every rank, in
+the next round's launch, decode the winner that the walk then conditions on.
+The words order by BF16 logit, then by lower token id, as the reference's
+first-index max does.
 """
 
 from __future__ import annotations
@@ -48,6 +49,7 @@ def _dspark_walk_round_kernel(
     gathered_ptr,  # [tp, rows] int64: the previous round's gathered winners
     rows,
     num_org,
+    base_row_stride,
     vocab_start,
     markov_vocab,
     tp,
@@ -60,7 +62,7 @@ def _dspark_walk_round_kernel(
     FROM_GATHER: tl.constexpr,
     FINISH: tl.constexpr,
 ):
-    row = tl.arange(0, ROWS)
+    row = tl.program_id(1).to(tl.int64) * ROWS + tl.arange(0, ROWS)
     row_ok = row < rows
     low_bits = tl.full([], 0xFFFFFFFF, tl.int64)
     if FROM_GATHER:
@@ -68,7 +70,9 @@ def _dspark_walk_round_kernel(
         # writes it into the block.
         best = tl.zeros([ROWS], dtype=tl.int64)
         for t in range(tp):
-            word = tl.load(gathered_ptr + t * rows + row, mask=row_ok, other=0)
+            word = tl.load(
+                gathered_ptr + t.to(tl.int64) * rows + row, mask=row_ok, other=0
+            )
             best = tl.maximum(best, word)
         prev = (low_bits - (best & low_bits)).to(tl.int32)
         if tl.program_id(0) == 0:
@@ -101,7 +105,9 @@ def _dspark_walk_round_kernel(
         bias = acc.to(tl.bfloat16).to(tl.float32)
         valid = row_ok[:, None] & vocab_ok[None, :]
         base = tl.load(
-            base_ptr + row[:, None] * num_org + vocab[None, :], mask=valid, other=0.0
+            base_ptr + row[:, None].to(tl.int64) * base_row_stride + vocab[None, :],
+            mask=valid,
+            other=0.0,
         )
         logit = (base.to(tl.float32) + bias).to(tl.bfloat16)
         # BF16 bits mapped to an order-preserving unsigned key.
@@ -130,13 +136,17 @@ def dspark_walk_round(
 ) -> None:
     """Propose ``tokens[:, column]``'s shard winner into ``packed``.
 
-    ``gathered`` holds the previous round's ``tp`` gathered words, rank-major;
-    None reads the previous token from ``tokens[:, column - 1]`` instead.
-    ``packed`` must be zero on entry.
+    ``gathered`` holds the previous round's ``tp`` gathered words, rank-major
+    (``tp`` is 1 once they were reduced with MAX); None reads the previous
+    token from ``tokens[:, column - 1]`` instead. ``packed`` must be zero on
+    entry.
     """
     rows, num_org = base_logits.shape
     rank = int(latent_table.shape[1])
-    _dspark_walk_round_kernel[(triton.cdiv(num_org, _BLOCK_V),)](
+    row_tile = min(64, max(16, triton.next_power_of_2(rows)))
+    _dspark_walk_round_kernel[
+        (triton.cdiv(num_org, _BLOCK_V), triton.cdiv(rows, row_tile))
+    ](
         base_logits,
         latent_table,
         bias_weight,
@@ -145,13 +155,14 @@ def dspark_walk_round(
         packed if gathered is None else gathered,
         rows,
         num_org,
+        base_logits.stride(0),
         vocab_start,
         int(latent_table.shape[0]),
         tp,
         tokens.stride(0),
         column,
         RANK=rank,
-        ROWS=max(16, triton.next_power_of_2(rows)),
+        ROWS=row_tile,
         BLOCK_V=_BLOCK_V,
         BLOCK_K=min(_BLOCK_K, rank),
         FROM_GATHER=gathered is not None,
@@ -166,7 +177,8 @@ def dspark_walk_finish(
     """Write the last round's winner, decoded from ``gathered``, into
     ``tokens[:, column]``."""
     rows = int(tokens.shape[0])
-    _dspark_walk_round_kernel[(1,)](
+    row_tile = min(64, max(16, triton.next_power_of_2(rows)))
+    _dspark_walk_round_kernel[(1, triton.cdiv(rows, row_tile))](
         tokens,
         tokens,
         tokens,
@@ -176,12 +188,13 @@ def dspark_walk_finish(
         rows,
         0,
         0,
+        0,
         1,
         tp,
         tokens.stride(0),
         column + 1,
         RANK=16,
-        ROWS=max(16, triton.next_power_of_2(rows)),
+        ROWS=row_tile,
         BLOCK_V=_BLOCK_V,
         BLOCK_K=16,
         FROM_GATHER=True,

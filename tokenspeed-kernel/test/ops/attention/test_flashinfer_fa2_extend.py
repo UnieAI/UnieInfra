@@ -36,6 +36,12 @@ import textwrap
 import pytest
 import torch
 
+# NVIDIA-only (SM90 / SM12x) kernels and selection.
+pytestmark = pytest.mark.skipif(
+    torch.version.hip is not None, reason="NVIDIA-only kernels"
+)
+
+
 requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA required"
 )

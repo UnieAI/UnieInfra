@@ -619,6 +619,7 @@ class Mapping(MappingBase):
         moe_ep_size: int | None = None,
         moe_dp_size: int | None = None,
         moe_weight_sharing_size: int | None = None,
+        dense_weight_sharing_size: int | None = None,
         vision_tp_size: int | None = None,
         vision_dp_size: int | None = None,
         linear_attn_tp_size: int | None = None,
@@ -676,6 +677,13 @@ class Mapping(MappingBase):
             ep_size=moe_ep_size,
             dp_size=moe_dp_size,
         )
+        self.dense_weight_sharing_size = dense_weight_sharing_size
+        if dense_weight_sharing_size is not None and (
+            dense_weight_sharing_size != moe_weight_sharing_size
+        ):
+            raise ValueError(
+                "Dense and expert weight sharing require the same group size"
+            )
         self.moe_weight_sharing_size = moe_weight_sharing_size
         if moe_weight_sharing_size is not None:
             if (
@@ -835,6 +843,25 @@ class Mapping(MappingBase):
     @cached_property
     def has_attn_dp(self) -> bool:
         return self.attn.has_dp
+
+    @cached_property
+    def all_reduce_groups(self) -> tuple[Group, ...]:
+        """Execution groups, in the same role order on every rank.
+
+        Sorting by rank IDs can reverse narrow/wide group order between peers
+        and assign different symmetric-heap offsets to the wider group.
+        """
+        groups = (
+            self.attn.tp_group,
+            self.attn.kvp_group,
+            self.attn.qcp_group,
+            self.linear_attn.tp_group,
+            self.attn.head_tp_group,
+            self.lm_head.tp_group,
+            self.dense.tp_group,
+            self.moe.tp_ep_group,
+        )
+        return tuple(group for group in dict.fromkeys(groups) if len(group) > 1)
 
     @cached_property
     def node_rank(self) -> int:

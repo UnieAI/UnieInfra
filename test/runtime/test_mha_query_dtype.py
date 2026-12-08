@@ -42,9 +42,9 @@ register_cuda_ci(est_time=5, suite="runtime-1gpu")
 BF16, FP8 = torch.bfloat16, torch.float8_e4m3fn
 
 
-def _backend(kv_cache_dtype: torch.dtype, backend_name: str) -> MHAAttnBackend:
+def _backend(kv_cache_dtype: torch.dtype) -> MHAAttnBackend:
     spec = MHAConfig(
-        backend_name=backend_name,
+        backend_name="mha",
         num_attention_heads=8,
         num_kv_heads=2,
         head_dim=64,
@@ -67,24 +67,16 @@ def _backend(kv_cache_dtype: torch.dtype, backend_name: str) -> MHAAttnBackend:
 
 
 @pytest.mark.parametrize(
-    "backend_name,kv_cache_dtype,mode,expected",
+    "kv_cache_dtype,mode,expected",
     [
-        # fa3 and fa4 read the FP8 cache with FP8 queries at decode.
-        ("fa3", FP8, ForwardMode.DECODE, FP8),
-        ("fa4", FP8, ForwardMode.DECODE, FP8),
+        # Decode reads the FP8 cache with FP8 queries.
+        (FP8, ForwardMode.DECODE, FP8),
         # A fresh prefill attends the activation-dtype K/V rows.
-        ("fa3", FP8, ForwardMode.EXTEND, BF16),
-        ("fa3", FP8, ForwardMode.MIXED, BF16),
-        ("fa3", BF16, ForwardMode.DECODE, BF16),
-        # Other leaves upcast the FP8 cache in-kernel and keep the activation dtype.
-        ("mha", FP8, ForwardMode.DECODE, BF16),
-        ("triton", FP8, ForwardMode.DECODE, BF16),
-        ("flashinfer", FP8, ForwardMode.DECODE, BF16),
+        (FP8, ForwardMode.EXTEND, BF16),
+        (FP8, ForwardMode.MIXED, BF16),
+        (BF16, ForwardMode.DECODE, BF16),
     ],
 )
-def test_decode_over_an_fp8_cache_reads_fp8_queries(
-    backend_name, kv_cache_dtype, mode, expected
-):
+def test_decode_over_an_fp8_cache_reads_fp8_queries(kv_cache_dtype, mode, expected):
     layer = PagedAttention(8, 64, 0.125, 2, 0, rotary_emb=None, qk_norm=None)
-    backend = _backend(kv_cache_dtype, backend_name)
-    assert backend.query_dtype(layer, mode, BF16) is expected
+    assert _backend(kv_cache_dtype).query_dtype(layer, mode, BF16) is expected

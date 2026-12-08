@@ -40,7 +40,9 @@
 #include "core/profile_span.h"
 #include "fsm/forward_events.h"
 #include "fsm/forward_states.h"
+#include "fsm/storage_events.h"
 #include "scheduler/capacity_model.h"
+#include "scheduler/operations/admission.h"
 #include "scheduler/operations/forward.h"
 #include "scheduler/operations/group_demands.h"
 #include "cache/prefix/prefix_hasher.h"
@@ -56,6 +58,10 @@ std::int32_t hostPoolBlocks(const SchedulerConfig& config) {
 
 std::int32_t snapshotPoolBlocks(const SchedulerConfig& config) {
     return config.HasSnapshotPool() ? config.snapshot_allocator.NumUsableBlocks() : 0;
+}
+
+std::int32_t diskPoolBlocks(const SchedulerConfig& config) {
+    return config.HasDiskCache() ? config.disk_allocator.NumUsableBlocks() : 0;
 }
 
 std::vector<std::int32_t> slotsPerParentByGroup(const SchedulerConfig& config) {
@@ -74,6 +80,15 @@ SchedulerConfig validated(SchedulerConfig config) {
     return config;
 }
 
+// Keep configuration errors ahead of policy selection, as in the original
+// constructor. The shared constructor also validates explicitly injected policies.
+std::unique_ptr<PrefillPolicy> makeConfiguredPrefillPolicy(const SchedulerConfig& config) {
+    config.Validate();
+    return MakePrefillPolicy(config.prefill_scheduling_policy.value_or(
+        config.enable_short_prefill_first ? PrefillSchedulingPolicyKind::kShortPrefillFirst
+                                          : PrefillSchedulingPolicyKind::kFifo));
+}
+
 CacheKey eventKey(const CacheKey& key) {
     // External events describe one scheduler-level boundary. Fold every
     // group/child offset behind that boundary into the same accounting key.
@@ -86,25 +101,42 @@ CacheKey eventKey(const CacheKey& key) {
 
 }  // namespace
 
-Scheduler::Scheduler(SchedulerConfig config)
+Scheduler::Scheduler(SchedulerConfig config) : Scheduler(config, makeConfiguredPrefillPolicy(config)) {}
+
+Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> prefill_policy)
     : config_{validated(std::move(config))},
+      checkpoints_{config_.ResolveCheckpoints()},
+      prefill_policy_{std::move(prefill_policy)},
       req_pool_allocator_{config_.max_resident_requests},
       decode_slots_{config_.role == Role::kD ? config_.max_batch_size : 0},
       snapshot_slots_{config_.max_retracted_requests},
       block_pool_{config_.device_allocator.NumUsableBlocks(), slotsPerParentByGroup(config_)},
       host_pool_{hostPoolBlocks(config_), config_.host_group_packing},
       snapshot_pool_{snapshotPoolBlocks(config_), config_.host_group_packing},
-      coordinator_{MakeCoordinator(MakeSpecsFromConfig(config_), config_.prefix_granularity, block_pool_,
-                                   config_.enable_l3_storage, hostPoolBlocks(config_) > 0 ? &host_pool_ : nullptr,
-                                   snapshotPoolBlocks(config_) > 0 ? &snapshot_pool_ : nullptr,
-                                   config_.StreamsDeviceCacheToHost(),
-                                   config_.host_write_policy == SchedulerConfig::HostWritePolicy::kWriteBack,
-                                   config_.CheckpointRetentionRequests(), config_.checkpoint_retention_leaf_distance)},
+      disk_pool_{diskPoolBlocks(config_), config_.host_group_packing},
+      coordinator_{MakeCoordinator(
+          MakeSpecsFromConfig(config_), config_.prefix_granularity, block_pool_, config_.enable_l3_storage,
+          hostPoolBlocks(config_) > 0 ? &host_pool_ : nullptr, diskPoolBlocks(config_) > 0 ? &disk_pool_ : nullptr,
+          snapshotPoolBlocks(config_) > 0 ? &snapshot_pool_ : nullptr, config_.StreamsDeviceCacheToHost(),
+          config_.host_write_policy == SchedulerConfig::HostWritePolicy::kWriteBack,
+          config_.CheckpointRetentionRequests(), config_.checkpoint_retention_leaf_distance)},
       tier_transfers_{coordinator_},
       storage_transfers_{config_.enable_l3_storage
                              ? std::make_unique<StorageTransferManager>(coordinator_, *config_.storage_config)
-                             : nullptr} {
+                             : nullptr},
+      disk_transfers_{config_.HasDiskCache() ? std::make_unique<DiskTransferManager>(coordinator_, *config_.disk_config)
+                                             : nullptr},
+      shared_l2_proxy_{config_.shared_l2_config ? std::make_unique<SharedL2Proxy>(coordinator_) : nullptr},
+      peer_exports_{config_.peer_config ? std::make_unique<PeerExports>(*config_.peer_config) : nullptr},
+      peer_host_landings_{config_.peer_config && config_.role != Role::kD
+                              ? std::make_unique<PeerHostLandings>(coordinator_, *config_.peer_config)
+                              : nullptr} {
+    coordinator_.ConfigureEviction(config_.ResolveEvictionConfig());
+    if (!prefill_policy_) throw std::invalid_argument("Scheduler: prefill policy must not be null");
     // config_.Validate() already ran; the body only derives state from it.
+    if (shared_l2_proxy_) {
+        coordinator_.SetDeviceHitCollection(true);
+    }
     cache_group_ids_.reserve(config_.cache_groups.size());
     for (const CacheGroupConfig& group : config_.cache_groups) {
         cache_group_ids_.push_back(group.group_id);
@@ -112,63 +144,17 @@ Scheduler::Scheduler(SchedulerConfig config)
     max_single_request_tokens_ = CapacityModel{config_}.MaxSingleRequestTokens(coordinator_.TotalLcmBlocks());
 
     if (config_.enable_kv_cache_events) {
-        coordinator_.SetCacheMutationSink([this](const CacheKey& key, CacheCoordinator::CacheMutation) {
-            markKvEventBoundaryForReconcile(eventKey(key));
+        coordinator_.SetCacheMutationSink([this](const CacheKey& key, CacheMutation mutation) {
+            const CacheKey boundary = eventKey(key);
+            // A Host block can arrive for a boundary no publication here ever
+            // described (an L3 read): without its tokens there is no event.
+            if (mutation == CacheMutation::kLowerTierResidency && !kv_event_boundaries_.contains(boundary)) {
+                return;
+            }
+            markKvEventBoundaryForReconcile(boundary);
         });
     }
 
-    // TOKENSPEED_KVSTORE_WRITE_POLICY: "reuse" (default), "reuse_pressure" or
-    // "eager" -- see CacheCoordinator::HostWritePolicy.
-    {
-        const char* policy = std::getenv("TOKENSPEED_KVSTORE_WRITE_POLICY");
-        const std::string name = policy != nullptr ? policy : "reuse";
-        if (name == "eager") {
-            coordinator_.SetHostWritePolicy(CacheCoordinator::HostWritePolicy::kEager);
-        } else if (name == "reuse_pressure") {
-            coordinator_.SetHostWritePolicy(CacheCoordinator::HostWritePolicy::kOnReuseOrPressure);
-        } else {
-            _assert(name == "reuse", "TOKENSPEED_KVSTORE_WRITE_POLICY must be eager, reuse or reuse_pressure");
-            coordinator_.SetHostWritePolicy(CacheCoordinator::HostWritePolicy::kOnReuse);
-        }
-    }
-
-    // TOKENSPEED_SHORT_PROMPT_TOKENS (default: one chunk) and
-    // TOKENSPEED_LONG_PREFILL_FLOOR (default: a quarter chunk): length-aware
-    // prefill admission. A short prompt no longer waits for a long chunked
-    // prefill to finish all its chunks. 0 disables.
-    {
-        const auto env_int = [](const char* name, std::int32_t fallback) {
-            const char* value = std::getenv(name);
-            return value != nullptr ? static_cast<std::int32_t>(std::atoi(value)) : fallback;
-        };
-        // Mixed-mode (prefill beside decodes) defaults are anchored to a
-        // reference chunk, not to the whole prefill budget: a large budget
-        // (8192) lets decode-free rounds, such as a burst of short prompts,
-        // prefill in one forward, while rounds that carry decodes keep the
-        // step time they have at the reference chunk (4096). A budget below
-        // the reference keeps the budget itself.
-        mixed_ref_chunk_ = std::max<std::int32_t>(
-            1, std::min(config_.max_scheduled_tokens, env_int("TOKENSPEED_MIXED_REF_CHUNK", 4096)));
-        short_prompt_tokens_ = std::max(0, env_int("TOKENSPEED_SHORT_PROMPT_TOKENS", config_.max_scheduled_tokens));
-        long_prefill_floor_ = std::max(0, env_int("TOKENSPEED_LONG_PREFILL_FLOOR", mixed_ref_chunk_ / 4));
-        // TOKENSPEED_MIXED_LONG_CHUNK (default: half a reference chunk, mixed mode only).
-        mixed_long_chunk_ = config_.enable_mixed_prefill_decode
-                                ? std::max(0, env_int("TOKENSPEED_MIXED_LONG_CHUNK", mixed_ref_chunk_ / 2))
-                                : 0;
-        // TOKENSPEED_MIXED_DECODE_REF (default 4, mixed mode only): beside more
-        // than this many decodes a round's prefill share shrinks as ref/decodes.
-        mixed_decode_ref_ =
-            config_.enable_mixed_prefill_decode ? std::max(0, env_int("TOKENSPEED_MIXED_DECODE_REF", 4)) : 0;
-        // TOKENSPEED_MIXED_PREFILL_FLOOR (default: an eighth of a reference
-        // chunk): the least prefill a shrunk mixed round keeps. It is separate
-        // from the admission floor above: at a quarter chunk it pinned 32
-        // decodes beside 1024 prefill tokens, so ref no longer mattered (Gemma 4
-        // 1K C32 P99 ITL 155 ms); an eighth halves that step while long prompts
-        // beside few decodes (128K C4) never reach the cap.
-        mixed_prefill_floor_ = std::max(0, env_int("TOKENSPEED_MIXED_PREFILL_FLOOR", mixed_ref_chunk_ / 8));
-        // TOKENSPEED_DECODE_EVERY_PREFILL_ROUNDS (default 0 = off, non-mixed mode only).
-        decode_every_prefill_rounds_ = std::max(0, env_int("TOKENSPEED_DECODE_EVERY_PREFILL_ROUNDS", 0));
-    }
     // Validate requires in-forward checkpoints, and with them prefix caching,
     // outside the D role, which computes no prompt; without a State group
     // there is no checkpoint to demote.
@@ -176,10 +162,15 @@ Scheduler::Scheduler(SchedulerConfig config)
     for (std::int32_t i = 0; i < coordinator_.NumGroups(); ++i) {
         has_state_group = has_state_group || coordinator_.GroupIsState(static_cast<std::size_t>(i));
     }
-    if (config_.demote_superseded_state_checkpoints && config_.role != Role::kD && has_state_group) {
+    if (checkpoints_.retention.demote_superseded && has_state_group) {
         checkpoint_lineage_.emplace();
     }
-    coordinator_.SetCheckpointDemotion(checkpoint_lineage_.has_value());
+    // A peer's complete read demotes the holder's copy (PeerExports::Release)
+    // through the same marks.
+    coordinator_.SetCheckpointDemotion(checkpoint_lineage_.has_value() || peer_exports_ != nullptr);
+    if (config_.peer_config) {
+        next_peer_lease_ = config_.peer_config->incarnation << 32;
+    }
 
     if (const char* level = std::getenv("SPDLOG_LEVEL")) {
         spdlog::set_level(spdlog::level::from_str(level));
@@ -192,18 +183,7 @@ Request* Scheduler::findRequest(const std::string& request_id) {
 }
 
 bool Scheduler::pdTransferInFlight(const Request& request) const {
-    switch (config_.role) {
-        case Role::kD:
-            return request.IsAnyOf<fsm::RemotePrefilling, fsm::PdTransferring>();
-        case Role::kP:
-            // Every page-holding state but Finishing, PdTransferring
-            // included: SucceededEvent moves a request to Finishing once the
-            // peer has read its pages.
-            return request.HoldsPages() && !request.Is<fsm::Finishing>();
-        case Role::kFused:
-            return false;
-    }
-    return false;
+    return PdTransferInFlight(config_.role, request);
 }
 
 bool Scheduler::PdTransferPinned(const std::string& request_id) const {
@@ -239,12 +219,16 @@ KvEventBatch Scheduler::DrainKvEventBatch() {
                                      ? static_cast<std::int32_t>(descriptor_tokens)
                                      : 0;
         const auto status = coordinator_.GetBoundaryEventStatus(boundary, tail_tokens);
-        if (status.publishable != event_boundary.published) {
-            mutations.push_back({event_boundary.stored->block_hash,
-                                 status.publishable ? event_boundary.stored : KvEventDescriptorRef{}});
+        const std::array<bool, kNumKvEventMedia> publishable{status.device_publishable, status.host_publishable,
+                                                             status.disk_publishable};
+        if (publishable != event_boundary.published) {
+            const bool anywhere = status.device_publishable || status.host_publishable || status.disk_publishable;
+            mutations.push_back({.block_hash = event_boundary.stored->block_hash,
+                                 .stored = anywhere ? event_boundary.stored : KvEventDescriptorRef{},
+                                 .resident = publishable});
         }
-        event_boundary.published = status.publishable;
-        if (!status.has_device_entries) kv_event_boundaries_.erase(it);
+        event_boundary.published = publishable;
+        if (!status.retains_descriptor) kv_event_boundaries_.erase(it);
     }
     // Cache keys own no payload; retain the allocation for the next round.
     kv_event_boundaries_to_reconcile_.clear();
@@ -255,12 +239,92 @@ bool Scheduler::ClearL1Cache() {
     return clearCache(false);
 }
 
+bool Scheduler::CanClearL1Cache() const {
+    return cacheIsClearable(false);
+}
+
 bool Scheduler::ClearCache() {
     return clearCache(true);
 }
 
+void Scheduler::CancelStorageBackups() {
+    if (storage_transfers_) storage_transfers_->CancelBackups();
+    if (disk_transfers_) disk_transfers_->DropCleaning();
+}
+
+void Scheduler::CancelStorageForClear() {
+    for (auto& request : requests_) {
+        releaseStorage(*request);
+        if (peer_host_landings_) {
+            if (const auto* prefetch = request->GetIf<fsm::Prefetching>();
+                prefetch != nullptr && prefetch->lease.IssuedBy(*peer_host_landings_)) {
+                request->Apply(fsm::FinishPrefetchEvent{std::nullopt});
+            }
+            if (auto* admission = request->AdmissionResourcesPtr();
+                admission != nullptr && admission->storage_hold &&
+                admission->storage_hold->lease.IssuedBy(*peer_host_landings_)) {
+                admission->storage_hold.reset();
+            }
+        }
+    }
+    CancelStorageBackups();
+}
+
 bool Scheduler::CanClearCache() const {
     return cacheIsClearable(true);
+}
+
+bool Scheduler::CanPrepareStorageClear() const {
+    const bool has_pd_transfers = std::ranges::any_of(
+        requests_, [this](const std::unique_ptr<Request>& request) { return pdTransferInFlight(*request); });
+    if (has_pd_transfers || tier_transfers_.HasAnyInFlight() || RetractedSize() > 0) return false;
+    auto storage_refs = storage_transfers_ ? storage_transfers_->HeldBlockRefs() : std::vector<const CacheBlockRef*>{};
+    if (disk_transfers_) {
+        const std::vector<const CacheBlockRef*> disk_refs = disk_transfers_->HeldHostBlockRefs();
+        storage_refs.insert(storage_refs.end(), disk_refs.begin(), disk_refs.end());
+    }
+    if (peer_host_landings_) {
+        const std::vector<const CacheBlockRef*> peer_refs = peer_host_landings_->HeldHostBlockRefs();
+        storage_refs.insert(storage_refs.end(), peer_refs.begin(), peer_refs.end());
+    }
+    return coordinator_.CacheIsClearableAfterStorageDrain(storage_refs);
+}
+
+bool Scheduler::CanClearCacheRetainingStorage() const {
+    const bool has_pd_transfers = std::ranges::any_of(
+        requests_, [this](const std::unique_ptr<Request>& request) { return pdTransferInFlight(*request); });
+    if (has_pd_transfers || tier_transfers_.HasAnyInFlight() || RetractedSize() > 0) return false;
+    // A Disk operation or a peer landing into Host is never retained across a
+    // clear: one finishing after it would publish the old contents.
+    if ((disk_transfers_ && disk_transfers_->HasPending()) || peerHostLandingsPending()) return false;
+    std::vector<const CacheBlockRef*> retained;
+    if (storage_transfers_) {
+        std::vector<std::uint64_t> leases;
+        for (const auto& request : requests_) {
+            if (const auto* prefetch = request->GetIf<fsm::Prefetching>(); prefetch && prefetch->lease) {
+                leases.push_back(prefetch->lease.OperationId());
+            }
+            if (const auto* admission = request->AdmissionResourcesPtr(); admission && admission->storage_hold) {
+                leases.push_back(admission->storage_hold->lease.OperationId());
+            }
+            if (const auto* admission = request->AdmissionResourcesPtr(); admission && admission->storage_base_hold) {
+                leases.push_back(admission->storage_base_hold->lease.OperationId());
+            }
+        }
+        if (!storage_transfers_->CanRetainForClear(leases)) return false;
+        retained = storage_transfers_->HeldBlockRefs();
+    }
+    return coordinator_.CacheIsClearableRetainingStorage(retained);
+}
+
+bool Scheduler::ClearCacheRetainingStorage() {
+    if (!CanClearCacheRetainingStorage()) return false;
+    CancelStorageForClear();
+    if (storage_transfers_) storage_transfers_->RetainForClear();
+    coordinator_.ClearCacheRetainingStorage();
+    ++plan_calls_;
+    spdlog::info("[Scheduler] flush completed with old storage references retained; remaining L3 capacity available");
+    return true;
 }
 
 bool Scheduler::cacheIsClearable(bool include_host) const {
@@ -298,6 +362,7 @@ bool Scheduler::clearCache(bool include_host) {
         spdlog::info("[Scheduler] flush {}cache rejected: cached blocks are still pinned", include_host ? "" : "L1 ");
         return false;
     }
+    ++plan_calls_;
     if (include_host && storage_transfers_) storage_transfers_->ClearMetadata();
     spdlog::info("[Scheduler] flush {}cache completed", include_host ? "" : "L1 ");
     return true;
@@ -436,6 +501,14 @@ void Scheduler::markKvEventBoundaryForReconcile(const CacheKey& boundary) {
     }
 }
 
+void Scheduler::SetCacheEventSink(std::shared_ptr<CacheEventSink> sink) {
+    if (submitted_requests_) {
+        throw std::logic_error("install the cache event sink before submitting requests");
+    }
+    req_pool_allocator_.SetEventSink(sink.get());
+    cache_event_sink_ = std::move(sink);
+}
+
 void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
     ProfileSpan profile_span{"Scheduler::SubmitRequests"};
     std::unordered_set<std::string> request_ids;
@@ -443,7 +516,13 @@ void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
     std::vector<std::unique_ptr<Request>> pending_requests;
     pending_requests.reserve(request_specs.size());
     const std::int32_t max_token_limit = CapacityModel::MaxRequestTokenLimit(config_);
+    const bool awaits_bootstrap = config_.role == Role::kD ||
+                                  (config_.role == Role::kP && config_.decode_allocation_policy !=
+                                                                   SchedulerConfig::DecodeAllocationPolicy::kDeferred);
     for (const RequestSpec& spec : request_specs) {
+        if (cache_event_sink_ && spec.admission_id == 0) {
+            throw std::invalid_argument("cache events require the control plane admission identity");
+        }
         if (spec.tokens.empty()) {
             throw std::invalid_argument("Scheduler: request tokens must be non-empty");
         }
@@ -478,7 +557,7 @@ void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
             throw std::invalid_argument("Scheduler: request token limit " + std::to_string(token_limit) +
                                         " exceeds cache capacity " + std::to_string(max_single_request_tokens_));
         }
-        pending_requests.push_back(std::make_unique<Request>(spec, config_.prefix_granularity, config_.role));
+        pending_requests.push_back(std::make_unique<Request>(spec, config_.prefix_granularity, awaits_bootstrap));
     }
 
     // With prefix caching, every first admission reads the prompt's page
@@ -492,6 +571,7 @@ void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
         }
     }
 
+    submitted_requests_ = submitted_requests_ || !pending_requests.empty();
     requests_.reserve(requests_.size() + pending_requests.size());
     for (std::size_t i = 0; i < request_specs.size(); ++i) {
         const bool inserted = requests_by_id_.emplace(request_specs[i].request_id, pending_requests[i].get()).second;
@@ -507,7 +587,7 @@ std::size_t Scheduler::BootstrappingSize() const {
 
 std::size_t Scheduler::WaitingSize() const {
     return static_cast<std::size_t>(std::ranges::count_if(requests_, [](const std::unique_ptr<Request>& request) {
-        return request->IsAnyOf<fsm::Submitted, fsm::Prefetching, fsm::Retracted, fsm::Restoring>() &&
+        return request->IsAnyOf<fsm::Submitted, fsm::Prefetching, fsm::PeerLooking, fsm::Retracted, fsm::Restoring>() &&
                !request->AwaitsBootstrap();
     }));
 }
@@ -516,6 +596,18 @@ std::size_t Scheduler::RetractedSize() const {
     return static_cast<std::size_t>(std::ranges::count_if(requests_, [](const std::unique_ptr<Request>& request) {
         return request->IsAnyOf<fsm::Retracted, fsm::Restoring>();
     }));
+}
+
+std::int64_t Scheduler::PendingPrefillTokens() const {
+    std::int64_t tokens = 0;
+    for (const auto& request : requests_) {
+        if (const auto* admission = request->AdmissionResourcesPtr()) {
+            tokens += std::int64_t{request->PrefillSize()} - admission->cached_prefix_tokens;
+        } else if (request->Is<fsm::Prefilling>()) {
+            tokens += std::int64_t{request->PrefillSize()} - request->NumComputedTokens();
+        }
+    }
+    return tokens;
 }
 
 std::size_t Scheduler::DecodingSize() const {
@@ -534,14 +626,33 @@ std::size_t Scheduler::ReadyWaitingSize() const {
 
 std::size_t Scheduler::PrefillSize() const {
     return static_cast<std::size_t>(std::ranges::count_if(requests_, [](const std::unique_ptr<Request>& request) {
-        return request->IsAnyOf<fsm::Prefilling, fsm::RemotePrefilling, fsm::PrefillAwaitingResult, fsm::PrefillDone>();
+        return request->IsAnyOf<fsm::Prefilling, fsm::RemotePrefilling, fsm::PrefillAwaitingResult,
+                                fsm::PrefillAwaitingDestination, fsm::PrefillDone>();
     }));
 }
 
 std::size_t Scheduler::RunningSize() const {
     return static_cast<std::size_t>(std::ranges::count_if(requests_, [](const std::unique_ptr<Request>& request) {
-        return request->IsAnyOf<fsm::Prefilling, fsm::PrefillAwaitingResult, fsm::PrefillDone, fsm::Decoding>();
+        return request->IsAnyOf<fsm::Prefilling, fsm::PrefillAwaitingResult, fsm::PrefillAwaitingDestination,
+                                fsm::PrefillDone, fsm::Decoding>();
     }));
+}
+
+std::size_t Scheduler::AwaitingDestinationSize() const {
+    return static_cast<std::size_t>(std::ranges::count_if(requests_, [](const std::unique_ptr<Request>& request) {
+        return request->Is<fsm::PrefillAwaitingDestination>();
+    }));
+}
+
+std::int32_t Scheduler::AwaitingDestinationLcmBlocks() const {
+    std::vector<std::span<const BlockTable>> request_tables;
+    for (const auto& request : requests_) {
+        if (!request->Is<fsm::PrefillAwaitingDestination>()) {
+            continue;
+        }
+        request_tables.emplace_back(request->BlockTablesRef());
+    }
+    return coordinator_.CountActiveLcmBlocks(request_tables);
 }
 
 std::size_t Scheduler::RemotePrefillSize() const {
@@ -552,6 +663,15 @@ std::size_t Scheduler::RemotePrefillSize() const {
 std::size_t Scheduler::PdTransferSize() const {
     return static_cast<std::size_t>(std::ranges::count_if(
         requests_, [this](const std::unique_ptr<Request>& request) { return pdTransferInFlight(*request); }));
+}
+
+std::size_t Scheduler::PrefillInflightSize() const {
+    if (config_.role != Role::kP) {
+        return 0;
+    }
+    return static_cast<std::size_t>(std::ranges::count_if(requests_, [](const std::unique_ptr<Request>& request) {
+        return request->IsAnyOf<fsm::PrefillDone, fsm::Decoding>();
+    }));
 }
 
 std::int32_t Scheduler::ActiveLcmBlocks() const {
@@ -576,6 +696,17 @@ std::int32_t Scheduler::ActiveLcmBlocks() const {
 }
 
 HostCacheStats Scheduler::GetHostCacheStats() const {
+    auto policy_stats = coordinator_.GdsStats();
+    policy_stats.checkpoint_planned = checkpoint_stats_->planned;
+    policy_stats.checkpoint_allocated = checkpoint_stats_->allocated;
+    policy_stats.checkpoint_materialized = checkpoint_stats_->materialized;
+    policy_stats.checkpoint_published = checkpoint_stats_->published;
+    policy_stats.checkpoint_cancelled = checkpoint_stats_->cancelled;
+    policy_stats.checkpoint_extra_blocks = checkpoint_stats_->extra_blocks;
+    policy_stats.checkpoint_chunk_end_fallbacks = checkpoint_stats_->chunk_end_fallbacks;
+    policy_stats.checkpoint_fresh_rejected = checkpoint_stats_->fresh_rejected;
+    policy_stats.checkpoint_rejected_extra_blocks = checkpoint_stats_->rejected_extra_blocks;
+    policy_stats.checkpoint_rejected_unmeasured = checkpoint_stats_->rejected_unmeasured;
     return HostCacheStats{
         .prefix_hits = prefix_hit_stats_,
         .storage_query_hit_tokens = storage_transfers_ ? storage_transfers_->QueryHitTokens() : std::uint64_t{0},
@@ -585,14 +716,15 @@ HostCacheStats Scheduler::GetHostCacheStats() const {
         .eviction_stores = tier_transfers_.WriteBackStatsFor(HostStoreCause::kEviction),
         .prefix_loads = tier_transfers_.PrefixLoadStats(),
         .restore_loads = tier_transfers_.RestoreLoadStats(),
-        .host_evictions = coordinator_.HostEvictions(),
-        .store_candidates_dropped_by_flush = coordinator_.StoreCandidatesDroppedByFlush(),
+        .host_evictions = coordinator_.Evictor().HostEvictions(),
+        .store_candidates_dropped_by_flush = coordinator_.Host().StoreCandidatesDroppedByFlush(),
         .dead_entries_not_written_back = coordinator_.DeadEntriesNotWrittenBack(),
         .demoted_entries_not_written_back = coordinator_.DemotedEntriesNotWrittenBack(),
         .device_evictions = coordinator_.DeviceEvictions(),
-        .lone_compactions = coordinator_.LoneCompactions(),
-        .lone_compaction_moves = coordinator_.LoneCompactionMoves(),
-        .checkpoint_resume_gaps = coordinator_.CheckpointResumeGaps(),
+        .gds_evictions = policy_stats,
+        .lone_compactions = lone_requests_.Compactions(),
+        .lone_compaction_moves = lone_requests_.CompactionMoves(),
+        .checkpoint_resume_gaps = coordinator_.History().CheckpointResumeGaps(),
     };
 }
 
@@ -624,7 +756,7 @@ std::int32_t Scheduler::RequestTokenSize(const std::string& id) const {
 bool Scheduler::CanAbortBeforeAdmission(const std::string& id) const {
     const auto it = requests_by_id_.find(id);
     return config_.role == Role::kFused && it != requests_by_id_.end() &&
-           it->second->IsAnyOf<fsm::Submitted, fsm::Prefetching>();
+           it->second->IsAnyOf<fsm::Submitted, fsm::Prefetching, fsm::PeerLooking>();
 }
 
 std::vector<std::int64_t> Scheduler::AdmissionCapacityCurve(std::int32_t token_step) const {
@@ -687,15 +819,41 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         ProfileSpan profile_span{"Scheduler::prepareStorage"};
         for (const auto& request : requests_) prepareStorage(*request);
     }
+    if (disk_transfers_) {
+        ProfileSpan profile_span{"Scheduler::prepareDisk"};
+        for (const auto& request : requests_) prepareDisk(*request);
+    }
+    if (peer_exports_) {
+        ProfileSpan profile_span{"Scheduler::preparePeer"};
+        for (const auto& request : requests_) preparePeer(*request);
+    }
     std::vector<Request*> candidates;
     candidates.reserve(requests_.size());
+    // During this build the cache guard is exclusive. Offer an answered but
+    // unreserved request to normal admission; only a committed local admission
+    // revokes the weak grant seen by the peer worker.
+    std::vector<std::pair<Request*, std::shared_ptr<fsm::PeerHostGrant>>> local_candidates;
     for (const auto& request : requests_) {
+        auto* looking = request->GetIf<fsm::PeerLooking>();
+        if (forward_allowed_ && looking && looking->host_grant && looking->host_grant->lookup_answered &&
+            !looking->host_grant->landing) {
+            local_candidates.emplace_back(request.get(), std::move(looking->host_grant));
+            request->Apply(fsm::FinishPeerLookupEvent{std::nullopt});
+        }
+        // With a shared L2 pool a waiting prompt waits for its lookup to be
+        // settled, so a prefix the pool holds is not recomputed.
+        if (const auto* waiting = request->GetIf<fsm::Submitted>();
+            waiting != nullptr && shared_l2_proxy_ &&
+            waiting->admission.shared_l2_lookup_state != fsm::SharedL2LookupState::kSettled) {
+            continue;
+        }
         if (request->IsAnyOf<fsm::Submitted, fsm::Prefilling, fsm::RemotePrefilling, fsm::PrefillDone, fsm::Decoding,
                              fsm::Retracted>()) {
             candidates.push_back(request.get());
         }
     }
     ++plan_calls_;
+    lone_requests_.StartPlan();
     const std::size_t num_live_requests = candidates.size();
     ExecutionPlan plan;
     for (const std::string& group_id : cache_group_ids_) {
@@ -708,6 +866,14 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         built = buildForwardOperations(plan, std::move(candidates), write_back_operations, options);
         builds_work = !built.forward.empty() || plan.remote_decode.has_value() || plan.remote_prefill.has_value();
         plan.With(ForwardBatch{std::move(built.forward)});
+    }
+    for (auto& [request, grant] : local_candidates) {
+        if (request->Is<fsm::Submitted>()) {
+            request->Apply(fsm::StartPeerLookupEvent{grant->lookup.lease, grant->lookup.deadline_us});
+            request->GetIf<fsm::PeerLooking>()->host_grant = std::move(grant);
+        } else if (request->IsAnyOf<fsm::Prefilling, fsm::PrefillDone>()) {
+            plan.peer_local_choices.emplace_back(request->Id(), "host_wait_local");
+        }
     }
     // What the build's admissions and restores evicted under the write-back
     // policy goes to the Host in this plan: their pages may already be granted
@@ -727,10 +893,44 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
             storage_transfers_->StartBackups();
         else
             storage_transfers_->DropBackups();
+        storage_transfers_->UpdateRetainedCapacityWarning();
         storage_operations = storage_transfers_->TakeCommands();
     }
+    // Cleaning copies dirty Host entries to Disk ahead of need; it runs after
+    // the build, whose write-backs and evictions it then sees.
+    std::vector<DiskOperation> disk_operations;
+    if (disk_transfers_) {
+        if (storage_allowed_)
+            disk_transfers_->StartCleaning();
+        else
+            disk_transfers_->DropCleaning();
+        disk_operations = disk_transfers_->TakeCommands();
+        // StartCleaning() may evict a last Disk State checkpoint via Disk LRU,
+        // leaving checkpoint-less Host History entries dead; collect them in the
+        // same round before DrainKvEventBatch reconciles residency.
+        coordinator_.CollectDeadEntries();
+    }
 
-    if (forward_allowed_ && config_.StreamsDeviceCacheToHost()) {
+    std::vector<SharedL2Operation> shared_l2_operations;
+    if (shared_l2_proxy_) {
+        // What the build's Device hits used, and what its admissions no
+        // longer hold: the lookups they consumed, and the load-backs that
+        // landed since the last plan.
+        shared_l2_operations = shared_l2_proxy_->NextOperations(coordinator_.TakeDeviceHits());
+        // The writes the finishes started pin their sources already: every
+        // plan carries them, as it does a finish's Host store, so a round
+        // without forwards does not hold them back.
+        for (SharedL2WriteOperation& write : std::exchange(finish_shared_l2_writes_, {})) {
+            shared_l2_operations.emplace_back(std::move(write));
+        }
+        if (forward_allowed_ && config_.StreamsDeviceCacheToHost()) {
+            // The Host tier is the pool's proxy: the queued publications are
+            // written to the pool, a bounded number at a time.
+            for (SharedL2WriteOperation& write : tier_transfers_.StartSharedL2Writes(*config_.shared_l2_config)) {
+                shared_l2_operations.emplace_back(std::move(write));
+            }
+        }
+    } else if (forward_allowed_ && config_.StreamsDeviceCacheToHost()) {
         // Boundary publications of live requests: their owners hold the pages,
         // and the ticket pins them until the ACK, so the copy stays off the
         // forward's critical path.
@@ -749,20 +949,38 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     if (!built.snapshot_stores.empty()) {
         plan.With(CacheOperation{SnapshotStoreBatch{built.snapshot_stores}});
     }
+    // The endpoints this plan's retractions published wait for the runtime's
+    // commit, which it acknowledges under one fence for the whole plan.
+    if (!uncommitted_state_pages_.empty()) {
+        plan.state_commit_fence = next_state_commit_fence_++;
+        state_commit_fences_.emplace(*plan.state_commit_fence, std::exchange(uncommitted_state_pages_, {}));
+    }
     if (!built.load_backs.empty()) {
         plan.With(CacheOperation{LoadBackBatch{built.load_backs}});
     }
     if (!built.snapshot_restores.empty()) {
         plan.With(CacheOperation{SnapshotRestoreBatch{built.snapshot_restores}});
     }
-    const bool has_storage_work = !storage_operations.empty();
+    // Landings into Host start before admission (preparePeer), in this plan
+    // whether or not it forwards.
+    for (PeerFetchOperation& fetch : std::exchange(peer_host_fetches_, {})) {
+        plan.peer_fetches.push_back(std::move(fetch));
+    }
+    const bool has_storage_work = !storage_operations.empty() || !disk_operations.empty();
+    const bool has_shared_l2_work = !shared_l2_operations.empty();
     for (auto& operation : storage_operations) {
+        plan.With(CacheOperation{std::move(operation)});
+    }
+    for (auto& operation : disk_operations) {
+        plan.With(CacheOperation{std::move(operation)});
+    }
+    for (auto& operation : shared_l2_operations) {
         plan.With(CacheOperation{std::move(operation)});
     }
     trackStalledRounds(num_live_requests,
                        /*plan_is_empty=*/!builds_work && write_back_operations.empty() &&
                            built.snapshot_stores.empty() && !has_storage_work && built.load_backs.empty() &&
-                           built.snapshot_restores.empty() && plan.aborts.empty());
+                           built.snapshot_restores.empty() && plan.aborts.empty() && !has_shared_l2_work);
     // The no-progress abort (docs/design/scheduler.md §1.4, §2), decided on
     // the diagnostic's own count: at the kNoProgressAbortPlans-th consecutive
     // stalled plan, unless lone-request compaction moved or published
@@ -776,8 +994,8 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     // warning as before. The abort ends the streak, like any plan carrying
     // an abort: the next request stuck alone is judged on a streak of its
     // own.
-    if (config_.role == Role::kFused && stalled_rounds_ >= kNoProgressAbortPlans &&
-        last_lone_compaction_plan_ != plan_calls_ && built.blocked_alone != nullptr) {
+    if (config_.role == Role::kFused && stalled_rounds_ >= kNoProgressAbortPlans && !lone_requests_.ActedInPlan() &&
+        built.blocked_alone != nullptr) {
         Request& stuck = *built.blocked_alone;
         const bool restore = stuck.Is<fsm::Retracted>();
         const std::string detail = fmt::format(
@@ -801,10 +1019,10 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
 }
 
 void Scheduler::trackStalledRounds(std::size_t num_live_requests, bool plan_is_empty) {
-    // With nothing out, only a new submission or an abort can change the next
-    // plan.
-    const bool stalled = forward_allowed_ && (!storage_transfers_ || !storage_transfers_->HasPending()) &&
-                         num_live_requests > 0 && plan_is_empty && !tier_transfers_.HasAnyInFlight() &&
+    // Retained and terminal-unknown storage only protect their own addresses;
+    // waiting for them cannot make a blocked request progress.
+    const bool stalled = forward_allowed_ && !StorageProgressPending() && num_live_requests > 0 && plan_is_empty &&
+                         !tier_transfers_.HasAnyInFlight() &&
                          std::ranges::none_of(requests_, [this](const std::unique_ptr<Request>& request) {
                              return request->ResultsInFlight() > 0 || pdTransferInFlight(*request);
                          });

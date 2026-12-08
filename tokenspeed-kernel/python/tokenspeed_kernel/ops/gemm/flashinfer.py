@@ -163,6 +163,7 @@ if gemm_fp8_nt_groupwise is not error_fn:
             "k_align": frozenset({128}),
             "mnk_problem_filter": frozenset({_supports_flashinfer_fp8_blockscale}),
             "a_contiguous": frozenset({True}),
+            "a_scales_layout": frozenset({"k_major"}),
             "b_contiguous": frozenset({True}),
             "block_scale_layout": frozenset({"canonical", "canonical_blackwell"}),
             "operands_aligned_16": frozenset({True}),
@@ -800,26 +801,7 @@ if has_flashinfer_cute_dsl_nvfp4_a16():
 _mm_bf16 = error_fn
 _fi_gemm = None
 # Automatic dispatch scope, not a TGV capability limit.
-BF16_GEMM_MAX_M = 4 if platform.arch_version == ArchVersion(10, 7) else 32
-
-# SM107 admits only the projection shapes with a measured CuTe DSL win over
-# cuBLAS nvjet on vr200 (fi 0.7.2/0.7.3 microbenchmarks; full-N >= 13312
-# projections and the LM head lose and stay on nvjet). (N, K) of the TP4
-# per-rank projections plus the existing TP1 o_proj admission.
-_SM107_BF16_GEMM_SHAPES = frozenset(
-    {
-        (2560, 6144),  # attention o_proj, TP1 (existing admission)
-        (3584, 2560),  # attention qkv gated proj, TP4
-        (4096, 2560),  # GDN in_proj, TP4
-        (4120, 2560),  # GDN in_proj (padded variant), TP4
-        (4160, 2560),  # GDN in_proj (padded variant), TP4
-        (2560, 1536),  # attention o_proj, TP4
-        (1280, 2560),  # MoE shared-expert gate_up, TP4
-        (2560, 640),  # MoE shared-expert down, TP4
-        (320, 2560),  # small-N router-class proj, TP4
-        (512, 2560),  # small-N gate-up proj, TP4
-    }
-)
+BF16_GEMM_MAX_M = 32
 
 if platform.is_nvidia and platform.arch_version in (
     *_CUTE_DSL_SM100_ARCHS,
@@ -859,16 +841,27 @@ def has_flashinfer_cute_dsl_bf16() -> bool:
     return _mm_bf16 is not error_fn and _declares_cute_dsl_backend(_mm_bf16)
 
 
+def _sm107_cute_dsl_bf16_admits(n: int, k: int, weight_bytes: int) -> bool:
+    """Whether SM107 runs an ``[n, k]`` BF16 weight on the CuTe DSL GEMM.
+
+    Microbenchmark on vr200 (FlashInfer 0.7.4, CUDA graphs, weights cold in L2,
+    N 256 to 248320, K 640 to 8192, M 1 to 32): CuTe DSL wins or ties cuBLASLt up
+    to N = 8192. Wider weights lose at 16 to 32 rows when K <= 1792 or when they
+    exceed 96 MiB (32768 x 2048 = 128 MiB and larger, such as an LM head). The
+    benchmark understates the in-situ win (cold L2, no PDL overlap), so the
+    bounds were confirmed by serving A/B.
+    """
+    return n <= 8192 or (k >= 2048 and weight_bytes <= 96 << 20)
+
+
 def _bf16_gemm_runner_names(k: int) -> list[str]:
     """Admit each backend by its own K contract, not their intersection."""
     if k <= 0:
         return []
     if platform.arch_version == ArchVersion(10, 7):
-        # SM107: pin CuTe DSL, the measured winner on every admitted shape
-        # (microbenchmarks; the AutoTuner joint pick chose TGV for
-        # (2560, 1536) in production, so the joint ranking is not trusted
-        # here). Only consulted for shapes in _SM107_BF16_GEMM_SHAPES, so the
-        # pin's effective scope is exactly that set.
+        # SM107: pin CuTe DSL, the measured winner on the weights
+        # _sm107_cute_dsl_bf16_admits admits (the AutoTuner joint pick chose
+        # TGV for (2560, 1536) in production, so its ranking is not trusted).
         return ["cute-dsl"] if k % 128 == 0 else []
     # TGV handles partial K tiles; its TMA rows need 16-byte (8 BF16) strides.
     runners = ["tgv"] if k % 8 == 0 else []
@@ -892,11 +885,13 @@ def flashinfer_joint_bf16_supported(
         and x.is_cuda
         and x.device == weight.device
         and x.ndim == weight.ndim == 2
-        # Limit SM107 dispatch to the measured projection set. Other dense
-        # projections keep their existing implementation.
         and (
             platform.arch_version != ArchVersion(10, 7)
-            or tuple(weight.shape) in _SM107_BF16_GEMM_SHAPES
+            or _sm107_cute_dsl_bf16_admits(
+                weight.shape[0],
+                weight.shape[1],
+                weight.numel() * weight.element_size(),
+            )
         )
         and x.dtype == weight.dtype == torch.bfloat16
         and x.shape[0] > 0
@@ -971,8 +966,7 @@ def autotune_bf16_gemm(x: torch.Tensor, weight: torch.Tensor) -> None:
 
     FI skips cached profiles. Scratch inputs/output never alias the model output;
     this function does nothing outside the startup autotune window. The scratch
-    row count exposes native profiles up to the dispatch bound: 1/2/4 on
-    SM107, and 1/2/4/8/16/32 on SM100/103.
+    row count exposes native profiles up to the dispatch bound: 1/2/4/8/16/32.
     """
     if is_autotuning() and flashinfer_joint_bf16_supported(x, weight, None):
         with torch.no_grad():
@@ -994,6 +988,11 @@ if platform.is_nvidia and platform.arch_version == ArchVersion(10, 7):
     except ImportError:
         # Older optional FlashInfer builds keep the existing registered GEMM.
         pass
+
+
+def prefer_bf16_small_n_splitk(m: int, n: int, k: int, *, enable_pdl: bool) -> bool:
+    """Give the available small-N policy precedence over startup GEMM shortcuts."""
+    return _bf16_splitk is not None and enable_pdl and _prefer_small_n_splitk(m, n, k)
 
 
 if _bf16_splitk is not None:
@@ -1071,21 +1070,21 @@ if _bf16_splitk is not None:
 
 
 # ===-----------------------------------------------------------------------===#
-# BF16 decode GEMM on small weights: pinned FlashInfer TGV tiles (SM100/103)
+# BF16 decode GEMM on small weights: pinned FlashInfer TGV tiles (SM100/103/107)
 # ===-----------------------------------------------------------------------===#
 #
 # With PDL and before serving, mm() runs a bias-free BF16 GEMM with
-# TGV_DECODE_MIN_M < M <= TGV_DECODE_MAX_M rows and
-# TGV_DECODE_MIN_K <= K <= TGV_DECODE_MAX_K on a weight of at most
-# TGV_DECODE_MAX_WEIGHT_BYTES with one TGV tile instead of cuBLASLt. Under
+# TGV_DECODE_MIN_M < M <= TGV_DECODE_MAX_M rows that select_tgv_decode_tile
+# admits with one TGV tile instead of cuBLASLt. Under
 # PDL, TGV's weight-load warp fills its shared-memory stages while the
 # producer kernel still runs; only its activation-load warp waits for the
 # producer. cuBLASLt loads nothing before the producer finishes. FI's tactic
 # profiling times each GEMM alone and cannot see this overlap, so the tile is
-# chosen here rather than by FI's tuner: the deepest-staged tile whose grid
-# fits in one wave. Without PDL there is no overlap, and cuBLASLt stays.
+# chosen here rather than by FI's tuner, from the GEMM's shape and the GPU's
+# SM count, shared memory and L2. Without PDL there is no overlap,
+# and cuBLASLt stays.
 #
-# FI's tuner keeps the 2-CTA TGV tactics 16 to 28, these tiles among them,
+# FI's tuner keeps the 2-CTA TGV tactics 16 to 28, SM100's tiles among them,
 # blocklisted (autotune() in ops/tuning.py) after replay failures of FI
 # 0.6.18's C++ TGV kernel. FI 0.7.2.post1 runs TGV as a CuTe DSL rewrite
 # (tgv_gemm_cute_ext), which these tiles call directly, outside the tuner.
@@ -1093,19 +1092,22 @@ if _bf16_splitk is not None:
 # kernels.
 
 # The policy routes rows above TGV_DECODE_MIN_M, the joint FlashInfer path's
-# bound on SM100 and SM103 (BF16_GEMM_MAX_M there; the GPU tests check that
-# they agree). BF16_GEMM_MAX_M itself follows the host GPU, 4 on SM107, so the
-# policy keeps its own bound and depends only on its arguments.
+# bound (BF16_GEMM_MAX_M; the GPU tests check that they agree). The policy
+# keeps its own bound and depends only on its arguments.
 TGV_DECODE_MIN_M = 32
 TGV_DECODE_MAX_M = 512
-TGV_DECODE_MAX_WEIGHT_BYTES = 16 << 20
 # Measured on GB300 against cuBLASLt in a captured PDL chain (an RMSNorm, then
-# this GEMM on a weight cold in L2): with K in this window TGV was faster on
-# most shapes; outside it, it lost on many shapes, down to 0.73x cuBLASLt's
-# speed: at K of 512 to 1024, at K >= 4096 with few weight rows, and on some
-# shapes at K = 1536.
+# this GEMM on a weight cold in L2): below this K, TGV lost on many shapes, down
+# to 0.73x cuBLASLt's speed at K of 512 to 1024 and on some shapes at K = 1536.
 TGV_DECODE_MIN_K = 2048
-TGV_DECODE_MAX_K = 3072
+# K-columns a pipeline stage holds (FlashInfer's _TGV_CUTE_EXT_CTA_K).
+TGV_CTA_K = 128
+# Activation rows per tile of the pinned tiles, in the order the policy tries them.
+TGV_DECODE_TILE_ROWS = (16, 32, 64, 128)
+# Pipeline bytes a grid may stage; above it, larger grids lost on a 212-SM GPU.
+TGV_DECODE_STAGED_BYTES = 36 << 20
+# Rows per SM below which TGV lost when most of K streams (on GB300 too, at K >= 4096).
+TGV_DECODE_MIN_ROWS_PER_SM = 10
 
 
 class TgvTile(NamedTuple):
@@ -1121,13 +1123,30 @@ class TgvTile(NamedTuple):
     use_2cta: bool  # a pair of CTAs computes a tile of 2 * cta_m weight rows
 
 
-# 2-CTA tiles of 128 weight rows by 16, 32 and 64 activation rows, each with
-# the most stages that fit in shared memory, in the order the policy tries them.
-TGV_DECODE_TILES = (
-    TgvTile(cta_m=64, cta_n=16, num_ab_stage=12, use_2cta=True),
-    TgvTile(cta_m=64, cta_n=32, num_ab_stage=11, use_2cta=True),
-    TgvTile(cta_m=64, cta_n=64, num_ab_stage=9, use_2cta=True),
-)
+def tgv_decode_tiles(smem_bytes: int) -> tuple[TgvTile, ...]:
+    """The pinned tiles for CTAs of ``smem_bytes`` of shared memory.
+
+    Each is a 2-CTA tile of 128 weight rows by one of
+    :data:`TGV_DECODE_TILE_ROWS` activation rows with as many stages as fit:
+    a stage holds :data:`TGV_CTA_K` columns of the CTA's 64 weight rows and
+    of half the tile's activation rows. FI's tactic table lists the tiles for
+    227 KiB (SM100, SM103) and 327 KiB (SM107) of shared memory.
+
+    Args:
+        smem_bytes: Shared memory per CTA that the TGV kernel launches with.
+
+    Returns:
+        One tile per entry of :data:`TGV_DECODE_TILE_ROWS`, in that order.
+    """
+    return tuple(
+        TgvTile(
+            cta_m=64,
+            cta_n=rows,
+            num_ab_stage=smem_bytes // ((64 + rows // 2) * TGV_CTA_K * 2),
+            use_2cta=True,
+        )
+        for rows in TGV_DECODE_TILE_ROWS
+    )
 
 
 def _ceil_div(a: int, b: int) -> int:
@@ -1140,57 +1159,83 @@ def select_tgv_decode_tile(
     n: int,
     k: int,
     weight_bytes: int,
-    arch: ArchVersion,
     sm_count: int,
+    smem_bytes: int,
+    l2_bytes: int,
     pdl: bool,
 ) -> TgvTile | None:
     """Choose the pinned TGV tile for a bias-free BF16 GEMM, or None.
 
     The choice depends only on the arguments, and it can only be one of
-    :data:`TGV_DECODE_TILES`, so compiling those tiles at startup covers
-    every row count.
+    ``tgv_decode_tiles(smem_bytes)``, so compiling those tiles at startup
+    covers every row count.
+
+    TGV gives each CTA a whole SM's shared memory and has no split-K. A
+    tile's grid is its weight-row tiles, rounded up to whole clusters, times
+    its activation-row tiles. While the producer runs, each CTA stages the
+    first ``num_ab_stage * TGV_CTA_K`` columns of its weight rows.
+
+    - When the deepest tile stages at least half of K, the policy chooses the
+      first of the 16-, 32- and 64-row tiles whose grid holds at most
+      :data:`TGV_DECODE_STAGED_BYTES` of ``smem_bytes`` pipelines and fits
+      in one wave.
+    - Otherwise most of K streams after the producer, each weight tile's K
+      on one CTA. The policy then routes only weights of at least
+      :data:`TGV_DECODE_MIN_ROWS_PER_SM` rows per SM and chooses the first
+      of the four tiles within that bound; failing that, for weights of
+      twice as many rows, it chooses the tile whose grid has the fewest CTAs
+      if that grid fits in one wave.
 
     Args:
         m: Activation rows.
         n: Weight rows, i.e. output columns.
         k: Weight columns, the reduction length.
         weight_bytes: Size of the weight in bytes.
-        arch: GPU architecture.
         sm_count: Number of streaming multiprocessors of the GPU.
+        smem_bytes: Shared memory per CTA that the TGV kernel launches with.
+        l2_bytes: L2 cache size of the GPU.
         pdl: Whether kernels launch with programmatic dependent launch
             (:func:`~tokenspeed_kernel.platform.pdl_enabled`). The tiles are
             pinned for the overlap PDL gives them, so without it no tile is
             chosen.
 
     Returns:
-        With PDL on SM100 and SM103, for
-        ``TGV_DECODE_MIN_M < m <= TGV_DECODE_MAX_M``,
-        ``TGV_DECODE_MIN_K <= k <= TGV_DECODE_MAX_K`` and
-        ``weight_bytes <= TGV_DECODE_MAX_WEIGHT_BYTES``, the first tile of
-        :data:`TGV_DECODE_TILES` whose grid has at most ``sm_count`` CTAs. TGV
-        gives each CTA a whole SM's shared memory and has no split-K, so a
-        larger grid runs in more than one wave. None otherwise.
+        With PDL, for ``TGV_DECODE_MIN_M < m <= TGV_DECODE_MAX_M``,
+        ``k >= TGV_DECODE_MIN_K`` and ``weight_bytes <= l2_bytes``, the tile
+        described above. None otherwise, or when no tile's grid fits.
     """
     if (
         not pdl
-        or arch not in _CUTE_DSL_SM100_ARCHS
         or not TGV_DECODE_MIN_M < m <= TGV_DECODE_MAX_M
-        or not TGV_DECODE_MIN_K <= k <= TGV_DECODE_MAX_K
-        or weight_bytes > TGV_DECODE_MAX_WEIGHT_BYTES
+        or k < TGV_DECODE_MIN_K
+        or weight_bytes > l2_bytes
     ):
         return None
-    for tile in TGV_DECODE_TILES:
-        # TGV's grid: weight-row tiles rounded up to whole clusters, times
-        # activation-row tiles.
-        cluster = 2 if tile.use_2cta else 1
-        weight_ctas = _ceil_div(_ceil_div(n, tile.cta_m), cluster) * cluster
-        if weight_ctas * _ceil_div(m, tile.cta_n) <= sm_count:
+    tiles = tgv_decode_tiles(smem_bytes)
+    streaming = k > 2 * tiles[0].num_ab_stage * TGV_CTA_K
+    if streaming and n < TGV_DECODE_MIN_ROWS_PER_SM * sm_count:
+        return None
+    # The 128-row tile stages the least K; it won only where most of K streams.
+    candidates = tiles if streaming else tiles[:-1]
+    # TGV's grid: weight-row tiles rounded up to whole clusters, times
+    # activation-row tiles.
+    grids = [
+        _ceil_div(_ceil_div(n, tile.cta_m), 2) * 2 * _ceil_div(m, tile.cta_n)
+        for tile in candidates
+    ]
+    staged = min(sm_count, TGV_DECODE_STAGED_BYTES // smem_bytes)
+    for tile, grid in zip(candidates, grids):
+        if grid <= staged:
             return tile
-    return None
+    if not streaming or n < 2 * TGV_DECODE_MIN_ROWS_PER_SM * sm_count:
+        return None
+    grid, tile = min(zip(grids, candidates))
+    return tile if grid <= sm_count else None
 
 
 def resolve_tgv_tactics(
     tactic_table: Sequence[tuple[int, int, int, bool]],
+    tiles: Sequence[TgvTile],
 ) -> dict[TgvTile, int] | None:
     """Look up the tactic id of each pinned tile in a FlashInfer TGV table.
 
@@ -1200,13 +1245,14 @@ def resolve_tgv_tactics(
     Args:
         tactic_table: FI's TGV tactic table. Entry ``i`` describes tactic
             ``i`` as ``(cta_m, cta_n, num_ab_stage, use_2cta)``.
+        tiles: The pinned tiles, such as :func:`tgv_decode_tiles`.
 
     Returns:
-        The tactic id of every tile of :data:`TGV_DECODE_TILES`, or None when
-        the table lacks one of them.
+        The tactic id of every tile of ``tiles``, or None when the table lacks
+        one of them.
     """
     tactics = {}
-    for tile in TGV_DECODE_TILES:
+    for tile in tiles:
         tactic = next(
             (i for i, entry in enumerate(tactic_table) if entry == tile), None
         )
@@ -1218,9 +1264,11 @@ def resolve_tgv_tactics(
 
 @dataclass(frozen=True)
 class _FlashInferTgv:
-    """FlashInfer's TGV launcher and the tactic id of each pinned tile."""
+    """FlashInfer's TGV launcher, the GPU's limits, and each pinned tactic."""
 
     run: Callable[..., torch.Tensor]
+    smem_bytes: int  # shared memory per CTA that the TGV kernel launches with
+    l2_bytes: int
     tactics: Mapping[TgvTile, int]
 
 
@@ -1228,12 +1276,17 @@ class _FlashInferTgv:
 def _flashinfer_tgv() -> _FlashInferTgv | None:
     """Bind the installed FlashInfer's TGV launcher and pinned tactics.
 
+    The pinned tiles are those of :func:`tgv_decode_tiles` for the shared
+    memory that FI's TGV kernel launches with on this GPU, CuTe DSL's
+    capacity for its architecture.
+
     Returns:
         The binding, or None, with one warning, when FlashInfer lacks the TGV
         module, a launcher this file can call, or one of the pinned tiles. The
         GEMMs then keep cuBLASLt.
     """
     try:
+        from cutlass.utils import get_smem_capacity_in_bytes
         from flashinfer.gemm.kernels.tgv_gemm_cute_ext import (
             _TGV_CUTE_EXT_TACTIC_CONFIGS,
             run_tgv_cute_ext,
@@ -1255,14 +1308,22 @@ def _flashinfer_tgv() -> _FlashInferTgv | None:
             "GEMMs on small weights keep cuBLASLt"
         )
         return None
-    tactics = resolve_tgv_tactics(_TGV_CUTE_EXT_TACTIC_CONFIGS)
+    arch = platform.arch_version
+    smem_bytes = get_smem_capacity_in_bytes(f"sm_{arch.major}{arch.minor}")
+    tiles = tgv_decode_tiles(smem_bytes)
+    tactics = resolve_tgv_tactics(_TGV_CUTE_EXT_TACTIC_CONFIGS, tiles)
     if tactics is None:
         logger.warning(
-            f"FlashInfer's TGV tactic table lacks one of {TGV_DECODE_TILES}; "
+            f"FlashInfer's TGV tactic table lacks one of {tiles}; "
             "decode-sized BF16 GEMMs on small weights keep cuBLASLt"
         )
         return None
-    return _FlashInferTgv(run=run_tgv_cute_ext, tactics=tactics)
+    return _FlashInferTgv(
+        run=run_tgv_cute_ext,
+        smem_bytes=smem_bytes,
+        l2_bytes=torch.cuda.get_device_properties().L2_cache_size,
+        tactics=tactics,
+    )
 
 
 def flashinfer_tgv_decode_tactic(
@@ -1282,21 +1343,22 @@ def flashinfer_tgv_decode_tactic(
         FlashInfer lists the pinned tiles. None otherwise, and the caller
         keeps its GEMM.
     """
-    if not flashinfer_joint_bf16_supported(x, weight, out):
+    if (
+        not flashinfer_joint_bf16_supported(x, weight, out)
+        or (tgv := _flashinfer_tgv()) is None
+    ):
         return None
     tile = select_tgv_decode_tile(
         m=x.shape[0],
         n=weight.shape[0],
         k=weight.shape[1],
         weight_bytes=weight.numel() * weight.element_size(),
-        arch=platform.arch_version,
         sm_count=platform.sm_count,
+        smem_bytes=tgv.smem_bytes,
+        l2_bytes=tgv.l2_bytes,
         pdl=pdl_enabled(),
     )
-    if tile is None:
-        return None
-    tgv = _flashinfer_tgv()
-    return None if tgv is None else tgv.tactics[tile]
+    return None if tile is None else tgv.tactics[tile]
 
 
 def flashinfer_tgv_decode_gemm(
@@ -1323,9 +1385,8 @@ def flashinfer_tgv_decode_gemm(
             :func:`flashinfer_joint_bf16_supported` or ``tactic`` is not a
             pinned tile of the installed FlashInfer.
     """
-    tgv = _flashinfer_tgv()
     if not flashinfer_joint_bf16_supported(x, weight, out) or (
-        tgv is None or tactic not in tgv.tactics.values()
+        (tgv := _flashinfer_tgv()) is None or tactic not in tgv.tactics.values()
     ):
         raise ValueError("Unsupported input to the pinned FlashInfer TGV GEMM")
     if out is None:
@@ -1357,7 +1418,8 @@ def warm_tgv_decode_gemm(x: torch.Tensor, weight: torch.Tensor) -> None:
             are used.
         weight: ``[N, K]`` weight of the encountered GEMM.
     """
-    if not is_warming_up():
+    # Only SM100, SM103 and SM107 bind FlashInfer's TGV.
+    if not is_warming_up() or _fi_gemm is None or (tgv := _flashinfer_tgv()) is None:
         return
     # The fewest rows routed. Fewer rows never need a larger grid, so if
     # they get no tile, no row count does.
@@ -1368,21 +1430,19 @@ def warm_tgv_decode_gemm(x: torch.Tensor, weight: torch.Tensor) -> None:
             n=weight.shape[0],
             k=weight.shape[1],
             weight_bytes=weight.numel() * weight.element_size(),
-            arch=platform.arch_version,
             sm_count=platform.sm_count,
+            smem_bytes=tgv.smem_bytes,
+            l2_bytes=tgv.l2_bytes,
             pdl=pdl_enabled(),
         )
         is None
-        # Asked only on SM100/SM103, where CUDA is present.
+        # Asked only on SM100, SM103 and SM107, where CUDA is present.
         or torch.cuda.is_current_stream_capturing()
     ):
         return
     with torch.no_grad():
         sample = x.new_zeros((m, weight.shape[1]))
         if not flashinfer_joint_bf16_supported(sample, weight, None):
-            return
-        tgv = _flashinfer_tgv()
-        if tgv is None:
             return
         for tactic in tgv.tactics.values():
             flashinfer_tgv_decode_gemm(sample, weight, None, tactic)

@@ -34,23 +34,25 @@ backups and layerwise load fences for L2, the slot-state image for the pool
 
 from __future__ import annotations
 
-import os
 import re
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 import psutil
 import torch
 from tokenspeed_kernel.ops.kvcache.host_transfer import (
+    BlockTransferBatch,
     HostTransferGeometry,
     HostTransferWorkspace,
+    StagingBuffer,
     build_host_transfer_geometry,
     transfer_cache_blocks,
 )
 
 from tokenspeed.runtime.utils import get_device_module
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 device_module = get_device_module()
 
@@ -231,6 +233,18 @@ def host_memory_share(*, nprocs_per_node: int, headroom_bytes: int) -> tuple[int
 
 
 def _pinned_rounding_limit_bytes() -> int | None:
+    if device_module.__name__ in {"torch_npu.npu", "torch.npu"}:
+        getter = getattr(torch._C, "_accelerator_getAllocatorSettings", None)
+        if getter is None:
+            return None
+        config = getter().replace(" ", "")
+        if "pin_memory_expandable_segments:False" not in config.split(","):
+            return None
+        limits_mb = re.findall(
+            r"(?:^|,)pinned_max_(?:round_threshold|cached_size)_mb:(\d+)(?=,|$)",
+            config,
+        )
+        return min((int(mb) * 1024**2 for mb in limits_mb), default=None)
     if device_module.__name__ != "torch.cuda" or (
         torch.version.cuda is None and torch.version.hip is None
     ):
@@ -258,18 +272,22 @@ def pinned_host_bytes(nbytes: int) -> int:
     return 1 << (nbytes - 1).bit_length()
 
 
-def largest_pinned_fit(room_bytes: int, *, block_bytes: int) -> int:
+def largest_pinned_fit(
+    room_bytes: int, *, block_bytes: int, padding_bytes: int = 0
+) -> int:
     """Largest whole-block buffer fitting the configured pinned allocator."""
     if block_bytes <= 0:
         raise ValueError("block_bytes must be positive")
-    if room_bytes <= 0:
+    if padding_bytes < 0:
+        raise ValueError("padding_bytes must be non-negative")
+    if room_bytes <= padding_bytes:
         return 0
-    aligned_bytes = room_bytes // block_bytes * block_bytes
-    if pinned_host_bytes(aligned_bytes) <= room_bytes:
+    aligned_bytes = (room_bytes - padding_bytes) // block_bytes * block_bytes
+    if pinned_host_bytes(aligned_bytes + padding_bytes) <= room_bytes:
         return aligned_bytes
     # Block alignment can cross back below a non-power-of-two rounding limit.
     rounded_room = 1 << (room_bytes.bit_length() - 1)
-    return rounded_room // block_bytes * block_bytes
+    return max(0, (rounded_room - padding_bytes) // block_bytes) * block_bytes
 
 
 def check_host_memory(
@@ -379,97 +397,39 @@ def build_transfer_geometry(
         num_device_lcm_blocks=layout.num_lcm_blocks,
         num_device_buffers=len(layout.buffers),
     )
-    if io_backend == "kernel" and device.type != "npu":
+    if io_backend == "kernel":
         geometry = geometry.bind(device, non_blocking=False)
     return geometry
-
-
-# Transfers of at least this many block rows skip the mapped-Host SM copy
-# kernel and use copy-engine DMA. The SM kernel moves Host memory through
-# PCIe loads and stores from 64 CTAs. A bulk write-back after a prefill wave
-# (thousands of blocks) keeps it busy for seconds at a few GB/s and takes SMs
-# from the forwards. The copy engine moves the same bytes at link speed
-# without SMs. Small transfers stay on the kernel, whose single launch is
-# cheaper than many DMA submissions.
-_DMA_MIN_BLOCKS = int(os.environ.get("TOKENSPEED_HOST_TRANSFER_DMA_MIN_BLOCKS", "64"))
-
-
-def _copy_backend_for(backend: str, num_transfers: int) -> str:
-    """The transport for one submission: DMA for bulk ``auto`` transfers."""
-    if backend == "auto" and _DMA_MIN_BLOCKS > 0 and num_transfers >= _DMA_MIN_BLOCKS:
-        return "dma"
-    return backend
-
-
-class _LaneSlot:
-    """One staging workspace plus the event after the last payload that read it."""
-
-    __slots__ = ("workspace", "payload_done")
-
-    def __init__(self) -> None:
-        self.workspace = HostTransferWorkspace()
-        self.payload_done = None
-
-    def is_free(self) -> bool:
-        return self.payload_done is None or self.payload_done.query()
 
 
 class HostTransferLane:
     """Staging for one kind of transfer submission.
 
-    A lane owns a small ring of transfer workspaces. Each workspace's pinned
-    metadata and Device tables are reused only after the payload that last
-    read them has completed, which the slot's ``payload_done`` event records.
-    Two submissions that must never wait on each other's staging (L2's
-    stream-ordered and pinned write-backs; the snapshot executor's stores and
-    restores) take separate lanes.
-
-    A single workspace is not enough. The metadata upload of submission N
-    queues on the transfer stream behind the payload of N-1, so a guard
-    recorded after that upload completes only when the N-1 payload does.
-    Submission N+1 would then block the submitting (forward) thread for that
-    entire copy. A bulk write-back after a prefill wave runs for seconds, so
-    the engine froze. With a ring, a submission takes a free workspace and
-    blocks only when every slot is still in flight. That bounds the staged
-    work and gives back-pressure without stalling the forward thread on one
-    slow copy.
+    A lane owns one transfer workspace and the event guarding that
+    workspace's pinned metadata staging. Two submissions that must never wait
+    on each other's staging (L2's stream-ordered and pinned write-backs; the
+    snapshot executor's stores and restores) take separate lanes.
+    Device metadata uses the cache transfer pool, including later growth
+    on the transfer stream.
     """
 
-    __slots__ = ("_slots", "_max_slots", "_last")
+    __slots__ = ("metadata_done", "workspace", "_memory_saver_adapter")
 
-    def __init__(self, max_slots: int | None = None) -> None:
-        if max_slots is None:
-            max_slots = int(os.environ.get("TOKENSPEED_HOST_TRANSFER_LANE_SLOTS", "4"))
-        self._max_slots = max(1, int(max_slots))
-        self._slots: list[_LaneSlot] = [_LaneSlot()]
-        self._last: _LaneSlot | None = None
-
-    @property
-    def workspace(self):
-        """The workspace of the most recent submission (or the first slot)."""
-        return (self._last or self._slots[0]).workspace
-
-    def _acquire(self) -> _LaneSlot:
-        for slot in self._slots:
-            if slot is not self._last and slot.is_free():
-                return slot
-        if self._last is not None and self._last.is_free():
-            return self._last
-        if len(self._slots) < self._max_slots:
-            slot = _LaneSlot()
-            self._slots.append(slot)
-            return slot
-        # Every slot is in flight: wait for the oldest submission (the slot
-        # after the most recent one, round-robin) to retire.
-        index = (self._slots.index(self._last) + 1) % len(self._slots)
-        slot = self._slots[index]
-        slot.payload_done.synchronize()
-        return slot
+    def __init__(
+        self,
+        memory_saver_adapter: TorchMemorySaverAdapter,
+        *,
+        staging_buffer: StagingBuffer | None = None,
+    ) -> None:
+        self.workspace = HostTransferWorkspace()
+        if staging_buffer is not None:
+            self.workspace.bind_staging_buffer(staging_buffer)
+        self.metadata_done = None
+        self._memory_saver_adapter = memory_saver_adapter
 
     def _stage(
         self,
-        slot: _LaneSlot,
-        transfers: Sequence[tuple[int, int, int]],
+        transfers: BlockTransferBatch | Sequence[tuple[int, int, int]],
         *,
         device_buffers,
         host_buffer,
@@ -477,30 +437,46 @@ class HostTransferLane:
         stream,
         backend: str,
     ) -> int:
-        """Load this submission's block pairs into ``slot``'s tables.
+        """Load this submission's block pairs into the lane's tables.
 
-        Returns the number of block rows staged. The slot is free (its last
-        payload, and so its last metadata upload, completed), so the pinned
-        source can be refilled from the CPU immediately. Address-table
-        allocation and the metadata H2D are enqueued on ``stream`` itself:
-        the payload kernel reads those tables from that stream.
+        Returns the number of block rows staged. CPU writes are not ordered by
+        stream FIFO, so the previous metadata upload is retired before its
+        pinned source is refilled, not at submit. Address-table allocation and
+        the metadata H2D are enqueued on ``stream`` itself: the payload kernel
+        reads those tables from that stream, and a copy issued on the caller's
+        stream would sit behind the wait recorded before this call with
+        nothing ordering it first.
         """
-        workspace = slot.workspace
-        num_blocks, _ = workspace.load_block_transfers(transfers, geometry=geometry)
-        with device_module.stream(stream):
-            mode = workspace.prepare_backend(
+        if self.metadata_done is not None and not self.metadata_done.query():
+            self.metadata_done.synchronize()
+        num_blocks, _ = self.workspace.load_block_transfers(
+            transfers, geometry=geometry
+        )
+        with (
+            device_module.stream(stream),
+            self._memory_saver_adapter.named_region("cache_transfer"),
+        ):
+            mode = self.workspace.prepare_backend(
                 device_buffers, host_buffer, backend=backend
             )
             if mode.uses_device_tables:
-                workspace.commit_block_transfers(
-                    num_blocks, device_buffers[0].device, non_blocking=True
-                )
+                if self.metadata_done is None:
+                    self.metadata_done = device_module.Event()
+                try:
+                    self.workspace.commit_block_transfers(
+                        num_blocks, device_buffers[0].device, non_blocking=True
+                    )
+                finally:
+                    # Also protect a partially submitted upload if staging
+                    # fails. This event excludes the payload transfer; Device
+                    # table reuse remains ordered by the stream's FIFO.
+                    self.metadata_done.record(stream)
         return num_blocks
 
     def _start(
         self,
         direction: str,
-        transfers: Sequence[tuple[int, int, int]],
+        transfers: BlockTransferBatch | Sequence[tuple[int, int, int]],
         *,
         device_buffers,
         host_buffer,
@@ -509,7 +485,7 @@ class HostTransferLane:
         prerequisite_stream,
         backend: str,
     ):
-        """Launch one whole-geometry batch on ``stream``; return its completion event.
+        """Launch one whole-geometry batch on ``stream`` and return its event.
 
         No layer-ready flags in either direction: a D2H's sources are read by
         nobody until the ACK, and an H2D's destinations are read by nothing in
@@ -518,7 +494,8 @@ class HostTransferLane:
 
         Args:
             direction: ``"d2h"`` or ``"h2d"``.
-            transfers: ``(group_index, device_block_id, host_block_id)`` rows,
+            transfers: A :class:`BlockTransferBatch` or sequence of
+                ``(group_index, device_block_id, host_block_id)`` rows with
                 1-based local block ids. Empty when every row of the op
                 belongs to other KVP ranks: the op then completes as an empty
                 copy -- nothing is staged and the transport is never asked for
@@ -545,56 +522,45 @@ class HostTransferLane:
             # read, or land on, their final bytes.
             stream.wait_stream(prerequisite_stream)
         if transfers:
-            backend = _copy_backend_for(backend, len(transfers))
-            slot = self._acquire()
-            # Mark the slot busy before staging: if staging raises midway, a
-            # partially submitted upload is still ordered behind this event.
-            slot.payload_done = None
-            self._last = slot
-            try:
-                num_blocks = self._stage(
-                    slot,
-                    transfers,
-                    device_buffers=device_buffers,
-                    host_buffer=host_buffer,
-                    geometry=geometry,
-                    stream=stream,
-                    backend=backend,
-                )
-                transfer_cache_blocks(
-                    direction,
-                    device_buffers,
-                    host_buffer,
-                    geometry,
-                    slot.workspace,
-                    stream,
-                    num_blocks=num_blocks,
-                    geometry_offset=0,
-                    num_geometry_rows=geometry.num_field_rows,
-                    backend=backend,
-                    grid_cap=None,
-                    layer_ready_flags=None,
-                )
-            except BaseException:
-                # Fence a partially submitted upload so the slot is reused
-                # only behind it.
-                tail = device_module.Event()
-                tail.record(stream)
-                slot.payload_done = tail
-                raise
+            num_blocks = self._stage(
+                transfers,
+                device_buffers=device_buffers,
+                host_buffer=host_buffer,
+                geometry=geometry,
+                stream=stream,
+                backend=backend,
+            )
+            transfer_cache_blocks(
+                direction,
+                device_buffers,
+                host_buffer,
+                geometry,
+                self.workspace,
+                stream,
+                num_blocks=num_blocks,
+                geometry_offset=0,
+                num_geometry_rows=geometry.num_field_rows,
+                backend=backend,
+                grid_cap=None,
+                layer_ready_flags=None,
+            )
         finish = device_module.Event()
         finish.record(stream)
-        if transfers:
-            # The completion event doubles as the slot's reuse guard: it is
-            # recorded right behind the payload that read the slot's tables.
-            slot.payload_done = finish
         return finish
 
-    def start_d2h(self, transfers: Sequence[tuple[int, int, int]], **launch):
+    def start_d2h(
+        self,
+        transfers: BlockTransferBatch | Sequence[tuple[int, int, int]],
+        **launch,
+    ):
         """Launch one Device-to-Host batch; arguments as for :meth:`_start`."""
         return self._start("d2h", transfers, **launch)
 
-    def start_h2d(self, transfers: Sequence[tuple[int, int, int]], **launch):
+    def start_h2d(
+        self,
+        transfers: BlockTransferBatch | Sequence[tuple[int, int, int]],
+        **launch,
+    ):
         """Launch one Host-to-Device batch; arguments as for :meth:`_start`."""
         return self._start("h2d", transfers, **launch)
 
@@ -616,14 +582,18 @@ class CompletionQueue:
         with self._lock:
             self._pending.append((finish_event, payload))
 
-    def pop_ready(self) -> list:
-        """Release the payloads whose events completed, oldest first. Never blocks."""
+    def pop_ready(self, *, on_ready: Callable[[Any], Any] | None = None) -> list:
+        """Release ready payloads, oldest first; never wait for a device event.
+
+        An optional, CPU-only observer freezes metadata immediately after each
+        successful query, before later queries or the caller processes any ACKs.
+        """
         ready = []
         with self._lock:
             still = []
             for finish_event, payload in self._pending:
                 if finish_event.query():
-                    ready.append(payload)
+                    ready.append(payload if on_ready is None else on_ready(payload))
                 else:
                     still.append((finish_event, payload))
             self._pending = still

@@ -528,10 +528,6 @@ def test_logits_gather_state_spans_the_vocab_of_a_transposed_quantized_head(
         return "ag-state"
 
     monkeypatch.setattr(logits_processor_module, "create_state", _create_state)
-    # The multicast probe reads the host's interconnect; this test is about sizing.
-    monkeypatch.setattr(
-        type(processor), "_tp_group_multicast_reachable", lambda self: True
-    )
     monkeypatch.setattr(
         logits_processor_module.pg_manager,
         "get_process_group",
@@ -1402,7 +1398,7 @@ def test_input_logprobs_match_the_output_logprob_arithmetic(chunk_tokens):
     metadata = LogitsMetadata(
         forward_mode=ForwardMode.EXTEND,
         query_shard=None,
-        gather_ids=torch.tensor([2, 4], device=device),
+        gather_ids=torch.tensor([2, 4], dtype=torch.int32, device=device),
         input_logprob_rows=_input_logprob_rows(
             rows, targets, num_input_rows=5, chunk_tokens=chunk_tokens, device=device
         ),
@@ -1448,7 +1444,7 @@ def test_input_logprobs_are_gathered_from_prefill_rows_of_a_mixed_batch():
     metadata = LogitsMetadata(
         forward_mode=ForwardMode.MIXED,
         query_shard=None,
-        gather_ids=torch.tensor([3, 4, 5], device=device),
+        gather_ids=torch.tensor([3, 4, 5], dtype=torch.int32, device=device),
         input_logprob_rows=_input_logprob_rows(
             [0, 1, 2], [1, 2, 3], num_input_rows=6, chunk_tokens=2, device=device
         ),
@@ -1463,15 +1459,12 @@ def test_input_logprobs_are_gathered_from_prefill_rows_of_a_mixed_batch():
 
     # Two prompt chunks (2 + 1 rows) then the three sampled rows.
     assert seen == [2, 1, 3]
-    # The reference runs the same per-chunk GEMMs: under TF32 (cuBLAS reads
-    # NVIDIA_TF32_OVERRIDE, which Engine exports) a 2-row and a 6-row product
-    # round differently, so only the row selection is exact, not the row count.
-    logits = torch.cat((hidden[0:2] @ weight.T, hidden[2:3] @ weight.T))
-    expected = torch.log_softmax(logits.float(), dim=-1)[
+    logits = hidden @ weight.T
+    expected = torch.log_softmax(logits[:3].float(), dim=-1)[
         torch.arange(3, device=device), torch.tensor([1, 2, 3], device=device)
     ]
     torch.testing.assert_close(out.input_token_logprobs, expected, rtol=0, atol=0)
-    assert out.next_token_logits.shape == (3, vocab)
+    torch.testing.assert_close(out.next_token_logits, logits[[3, 4, 5]])
 
 
 def test_input_logprobs_refuse_a_model_that_narrowed_its_logits_rows():
@@ -2123,6 +2116,51 @@ def test_sampled_vocab_fallback_finishes_all_rows(monkeypatch):
     torch.testing.assert_close(actual, torch.cat((logits, logits + 100), dim=1))
 
 
+@pytest.mark.parametrize("vocab", [8, 7, 5, 4])
+def test_sampled_rows_stay_sharded_when_the_vocabulary_ends_in_the_last_shard(
+    vocab,
+):
+    """A head padded past the vocabulary keeps its sampled rows sharded while
+    the padding stays inside the last shard; the shard selects from its real
+    columns only, and the sampler is asked about the narrowest one."""
+    from transformers import PretrainedConfig
+
+    asked = []
+
+    def supports(dtype, columns, tp_size):
+        asked.append(columns)
+        return True
+
+    shards = []
+    for rank in (0, 1):
+        processor = LogitsProcessor(
+            PretrainedConfig(vocab_size=vocab),
+            tp_rank=rank,
+            tp_size=2,
+            tp_group=(0, 1),
+            attn_tp_size=1,
+            dp_lm_head_tp=False,
+        )
+        head = ParallelLMHead(
+            8,
+            2,
+            params_dtype=torch.bfloat16,
+            padding_size=1,
+            tp_rank=rank,
+            tp_size=2,
+            tp_group=(0, 1),
+        )
+        kept = processor.keep_sampled_logits_vocab_sharded(head, supports)
+        # The last shard would hold only padding.
+        assert kept == (vocab > 4)
+        if kept:
+            logits = torch.zeros(3, 4, dtype=torch.bfloat16)
+            shards.append(processor.sampled_vocab_shard(logits, head).columns)
+    if vocab > 4:
+        assert asked == [vocab - 4, vocab - 4]
+        assert shards == [4, vocab - 4]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("attn_tp,head_tp", [(2, 8), (2, 2), (4, 2), (1, 8)])
 @pytest.mark.parametrize("rank", range(8))
@@ -2260,3 +2298,43 @@ def test_dp_head_argmax_and_local_head_input(monkeypatch, attn_tp, head_tp, rank
         torch.testing.assert_close(
             result.next_token_logits, hidden[rank] @ head.weight.T * 2.0
         )
+
+
+@pytest.mark.parametrize("reduced", [True, False])
+def test_packed_key_argmax_reduces_through_a_prepared_word_max(monkeypatch, reduced):
+    """The packed keys take the group's word MAX where the backend prepared
+    one, and the all-reduce MAX otherwise."""
+    keys = torch.tensor([7, 3], dtype=torch.int64)
+
+    def fake_keys(logits, *, vocab_offset, out):
+        assert vocab_offset == 8
+        return out.copy_(keys)
+
+    def fake_word_max(words, group):
+        assert group == (0, 1)
+        if reduced:
+            words.add_(100)  # the group's maximum, as another rank sent it
+        return reduced
+
+    def fake_all_reduce(tensor, group, op):
+        assert not reduced, "a prepared word MAX replaces the all-reduce"
+        assert group == (0, 1) and op == torch.distributed.ReduceOp.MAX
+        return tensor + 200
+
+    monkeypatch.setattr(
+        logits_processor_module, "vocab_parallel_argmax_keys", fake_keys
+    )
+    monkeypatch.setattr(
+        logits_processor_module,
+        "argmax_key_index",
+        lambda keys, *, out: out.copy_(keys),
+    )
+    monkeypatch.setattr(
+        logits_processor_module,
+        "get_global_backend",
+        lambda: SimpleNamespace(try_word_max=fake_word_max),
+    )
+    monkeypatch.setattr(logits_processor_module, "all_reduce", fake_all_reduce)
+
+    ids = VocabParallelArgmax((0, 1), 8)(torch.zeros((2, 4)))
+    assert ids.tolist() == ([107, 103] if reduced else [207, 203])

@@ -1832,4 +1832,6 @@ def _audio_features_to_encode(
     return features, slots, admission_ids
 
 
-EntryClass = WhisperForConditionalGeneration
+# Not published: Whisper served through the in-process engine's ASR
+# endpoint, which the Rust engine host replaced (UnieInfra merge of upstream).
+EntryClass = []

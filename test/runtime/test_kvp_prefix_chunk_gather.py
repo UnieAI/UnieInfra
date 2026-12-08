@@ -997,7 +997,6 @@ def test_startup_keeps_nccl_where_a_fused_window_could_deadlock(
                         prefix="model.layers.0.mlp.experts",
                         tp_rank=0,
                         tp_size=1,
-                        ep_token_layout=None,
                     )
                 ]
             )
@@ -1092,6 +1091,7 @@ def test_startup_keeps_nccl_beside_fused_dp_projections(startup_verdicts):
             output_size=128,
             max_tokens=16,
             dtype=torch.bfloat16,
+            weight_dtype=torch.bfloat16,
             device=torch.device("cpu"),
         ),
         backend=None,

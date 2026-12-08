@@ -25,7 +25,8 @@ engine host's ingress checks each request's logprob asks against
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+
+from tokenspeed.runtime.configs.numerics import BLOCKWISE_LOGPROB_ORDERS
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,8 @@ class LogprobServability:
             prompt row's activations.
         logprob_order: ``--logprob-order``; the top-k alternatives need
             ``torch``.
+        blockwise_logprob_order: Whether the selected order uses the shared
+            blockwise normalizer required for binary full-vocabulary output.
         pipeline_parallel: The engine runs pipeline stages.
         disaggregated: The engine is one role of a disaggregated deployment.
         vocab_size: The model's vocabulary size.
@@ -48,9 +51,11 @@ class LogprobServability:
     enable_output_logprobs: bool
     supports_prompt_logprobs: bool
     logprob_order: str
+    blockwise_logprob_order: bool
     pipeline_parallel: bool
     disaggregated: bool
     vocab_size: int
+    full_vocab_top_k: int
 
     @classmethod
     def of(
@@ -61,248 +66,12 @@ class LogprobServability:
             enable_output_logprobs=server_args.enable_output_logprobs,
             supports_prompt_logprobs=supports_prompt_logprobs,
             logprob_order=server_args.logprob_order,
+            blockwise_logprob_order=server_args.logprob_order
+            in BLOCKWISE_LOGPROB_ORDERS,
             pipeline_parallel=(
                 server_args.mapping is not None and server_args.mapping.has_pp
             ),
             disaggregated=server_args.disaggregation_mode != "null",
             vocab_size=vocab_size,
+            full_vocab_top_k=server_args.full_vocab_top_k,
         )
-
-
-# --- definitions restored from the pre-merge branch (D3-3) ---
-
-if TYPE_CHECKING:
-    from tokenspeed.runtime.engine.async_llm import AsyncLLM
-    from tokenspeed.runtime.engine.io_struct import BatchStrOut
-
-
-def resolve_logprob_start_len(logprob_start_len: int | None, input_len: int) -> int:
-    """Resolve an SGLang ``logprob_start_len`` against a prompt of ``input_len``.
-
-    SGLang semantics: ``-1`` (or omitted) means "the last prompt token only",
-    so the response's ``input_token_logprobs`` is the single ``(None,
-    last_token)`` entry and no prompt position needs logits. Any start at or
-    past the prompt end is a client error.
-
-    Args:
-        logprob_start_len: The request's value; ``None`` and ``-1`` select the
-            default.
-        input_len: The (padded) prompt length the start is relative to.
-
-    Returns:
-        The start position in ``[0, input_len)``.
-
-    Raises:
-        ValueError: ``logprob_start_len`` is below ``-1`` or ``>= input_len``.
-    """
-    if logprob_start_len is None or logprob_start_len == -1:
-        return max(input_len - 1, 0)
-    if logprob_start_len < -1:
-        raise ValueError(
-            f"logprob_start_len must be -1 or >= 0, got {logprob_start_len}."
-        )
-    if logprob_start_len >= input_len:
-        raise ValueError(
-            f"logprob_start_len ({logprob_start_len}) must be smaller than the "
-            f"prompt length ({input_len})."
-        )
-    return logprob_start_len
-
-
-@dataclass
-class Logprob:
-    """Per-output-token logprob entry (vLLM-style).
-
-    Attributes:
-        logprob: log-probability of the sampled token.
-        rank: slot rank of the entry; 0 for the sampled token. NOTE: this is the
-            slot index, not the token's rank in the full-vocab distribution.
-    """
-
-    logprob: float
-    rank: int = 0
-
-    def to_dict(self) -> dict:
-        """JSON-safe view for serving boundaries that can't ship dataclasses."""
-        return {"logprob": self.logprob, "rank": self.rank}
-
-
-class LogprobsProcessor:
-    """Render sampler logprob wire arrays into per-request meta_info entries.
-
-    Holds an engine reference for the live ``tokenizer`` used when the SGLang
-    dialect requests text decoding (``return_text=True``). The vLLM dialect does
-    not detokenize, so the tokenizer is never touched there.
-    """
-
-    def __init__(self, engine: AsyncLLM) -> None:
-        self.engine = engine
-
-    def convert_logprob_style(
-        self,
-        logprobs_info: dict,
-        fmt: str,
-        top_logprobs_num: int,
-        token_ids_logprob: list[int] | None,
-        return_text: bool,
-        recv_obj: BatchStrOut,
-        recv_obj_index: int,
-    ) -> None:
-        """Render ``recv_obj``'s logprob arrays into ``logprobs_info``.
-
-        ``fmt`` selects the dialect: ``"vllm"``, ``"sglang"``, or ``"both"``.
-        Lists EXTEND across streamed frames, so this may be called repeatedly
-        for one request.
-        """
-        if fmt in ("vllm", "both"):
-            self._render_vllm(logprobs_info, recv_obj, recv_obj_index)
-        if fmt in ("sglang", "both"):
-            self._render_sglang(
-                logprobs_info,
-                top_logprobs_num,
-                token_ids_logprob,
-                return_text,
-                recv_obj,
-                recv_obj_index,
-            )
-
-    # --- shared wire access -------------------------------------------------
-
-    @staticmethod
-    def _row(recv_obj, field: str, idx: int):
-        # Defensive: sampler may not have populated logprobs for this request
-        # (e.g. backend doesn't support logprobs, overlap race). Treat missing
-        # or out-of-range wire fields as empty rather than crashing the loop.
-        lst = getattr(recv_obj, field, None) or []
-        return lst[idx] if idx < len(lst) else []
-
-    # --- vLLM renderer ------------------------------------------------------
-
-    def _render_vllm(
-        self, logprobs_info: dict, recv_obj: BatchStrOut, idx: int
-    ) -> None:
-        """Emit ``logprobs`` (list[dict[int, Logprob]]) + ``cumulative_logprob``.
-
-        Only the sampled token's logprob is materialized (rank 0).
-        """
-        out_sampled_val = self._row(recv_obj, "output_token_logprobs_val", idx)
-        out_sampled_idx = self._row(recv_obj, "output_token_logprobs_idx", idx)
-        positions = [
-            {int(out_sampled_idx[p]): Logprob(logprob=float(out_sampled_val[p]))}
-            for p in range(len(out_sampled_idx))
-        ]
-        logprobs_info.setdefault("logprobs", []).extend(positions)
-        logprobs_info["cumulative_logprob"] = logprobs_info.get(
-            "cumulative_logprob", 0.0
-        ) + (float(sum(out_sampled_val)) if out_sampled_val else 0.0)
-
-    # --- SGLang renderer ----------------------------------------------------
-
-    def _render_sglang(
-        self,
-        logprobs_info: dict,
-        top_logprobs_num: int,
-        token_ids_logprob: list[int] | None,
-        return_text: bool,
-        recv_obj: BatchStrOut,
-        idx: int,
-    ) -> None:
-        """Emit the SGLang tuple-list keys (``{input,output}_token_logprobs``,
-        and the top-k / token-id variants when requested)."""
-
-        def _get(field: str):
-            return self._row(recv_obj, field, idx)
-
-        input_token_logprobs = logprobs_info.get("input_token_logprobs", [])
-        output_token_logprobs = logprobs_info.get("output_token_logprobs", [])
-        input_token_logprobs.extend(
-            self.detokenize_logprob_tokens(
-                _get("input_token_logprobs_val"),
-                _get("input_token_logprobs_idx"),
-                return_text,
-            )
-        )
-        output_token_logprobs.extend(
-            self.detokenize_logprob_tokens(
-                _get("output_token_logprobs_val"),
-                _get("output_token_logprobs_idx"),
-                return_text,
-            )
-        )
-        logprobs_info["input_token_logprobs"] = input_token_logprobs
-        logprobs_info["output_token_logprobs"] = output_token_logprobs
-
-        if top_logprobs_num > 0:
-            input_top_logprobs = logprobs_info.get("input_top_logprobs", [])
-            output_top_logprobs = logprobs_info.get("output_top_logprobs", [])
-            input_top_logprobs.extend(
-                self.detokenize_top_logprobs_tokens(
-                    _get("input_top_logprobs_val"),
-                    _get("input_top_logprobs_idx"),
-                    return_text,
-                )
-            )
-            output_top_logprobs.extend(
-                self.detokenize_top_logprobs_tokens(
-                    _get("output_top_logprobs_val"),
-                    _get("output_top_logprobs_idx"),
-                    return_text,
-                )
-            )
-            logprobs_info["input_top_logprobs"] = input_top_logprobs
-            logprobs_info["output_top_logprobs"] = output_top_logprobs
-
-        if token_ids_logprob is not None:
-            input_token_ids_logprobs = logprobs_info.get("input_token_ids_logprobs", [])
-            output_token_ids_logprobs = logprobs_info.get(
-                "output_token_ids_logprobs", []
-            )
-            input_token_ids_logprobs.extend(
-                self.detokenize_top_logprobs_tokens(
-                    _get("input_token_ids_logprobs_val"),
-                    _get("input_token_ids_logprobs_idx"),
-                    return_text,
-                )
-            )
-            output_token_ids_logprobs.extend(
-                self.detokenize_top_logprobs_tokens(
-                    _get("output_token_ids_logprobs_val"),
-                    _get("output_token_ids_logprobs_idx"),
-                    return_text,
-                )
-            )
-            logprobs_info["input_token_ids_logprobs"] = input_token_ids_logprobs
-            logprobs_info["output_token_ids_logprobs"] = output_token_ids_logprobs
-
-    def detokenize_logprob_tokens(
-        self,
-        token_logprobs_val: list[float],
-        token_logprobs_idx: list[int],
-        decode_to_text: bool,
-    ):
-        if not decode_to_text:
-            return [
-                (logprob, token_id, None)
-                for logprob, token_id in zip(token_logprobs_val, token_logprobs_idx)
-            ]
-        if self.engine.tokenizer is None:
-            raise RuntimeError("Tokenizer is required to decode logprob tokens.")
-        token_texts = self.engine.tokenizer.batch_decode(token_logprobs_idx)
-        return list(zip(token_logprobs_val, token_logprobs_idx, token_texts))
-
-    def detokenize_top_logprobs_tokens(
-        self,
-        token_logprobs_val: list,
-        token_logprobs_idx: list,
-        decode_to_text: bool,
-    ):
-        # One [k] entry per position (batch all top-k tokens across positions).
-        ret = []
-        for logprobs, token_ids in zip(token_logprobs_val, token_logprobs_idx):
-            if logprobs:
-                ret.append(
-                    self.detokenize_logprob_tokens(logprobs, token_ids, decode_to_text)
-                )
-            else:
-                ret.append(None)
-        return ret

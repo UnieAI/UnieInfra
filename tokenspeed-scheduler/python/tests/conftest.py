@@ -2,13 +2,6 @@
 
 from __future__ import annotations
 
-import os
-
-# The scheduler's Host write policy defaults to "reuse" (pages reach the Host
-# after a second Device hit). Most scheduler tests pin store/op sequences written
-# for eager streaming, so run them eager unless the caller chose a policy.
-os.environ.setdefault("TOKENSPEED_KVSTORE_WRITE_POLICY", "eager")
-
 try:
     import tokenspeed_scheduler as ts
 except ImportError:  # test modules importorskip on their own

@@ -36,7 +36,9 @@ class TestServedModelNameMulti(unittest.TestCase):
 
     def test_rebuilding_from_fields_keeps_all_names(self):
         sa = prepare_server_args(["--model", "m", "--served-model-name", "a", "b", "c"])
-        rebuilt = ServerArgs(**dataclasses.asdict(sa))
+        rebuilt = ServerArgs(
+            **{f.name: getattr(sa, f.name) for f in dataclasses.fields(sa) if f.init}
+        )
         self.assertEqual(rebuilt.served_model_name, "a")
         self.assertEqual(rebuilt.served_model_names, ["a", "b", "c"])
 

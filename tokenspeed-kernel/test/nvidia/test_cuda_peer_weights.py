@@ -20,18 +20,27 @@
 
 from __future__ import annotations
 
-"""Run with torchrun --nproc-per-node=2 -m pytest <this file> on a fabric host."""
+"""Run with torchrun --nproc-per-node=2 -m pytest <this file>.
+
+Each test runs once per shareable handle type. Fabric handles need an IMEX
+channel; without one the fabric cases skip and POSIX descriptors still run.
+"""
 import os
+import socket
 from datetime import timedelta
 
 import pytest
 import torch
 import torch.distributed as dist
+
+pytest.importorskip("cuda.bindings.driver")
+
 from tokenspeed_kernel.ops.communication.peer_weights import (
     ExpertPartition,
     ExpertWeightShard,
     create_peer_weight_store,
 )
+from tokenspeed_kernel.thirdparty.cuda.dwdp import vmm
 
 
 @pytest.fixture(scope="module")
@@ -41,7 +50,7 @@ def peers():
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
     torch.set_num_threads(2)
-    dist.init_process_group("gloo", timeout=timedelta(minutes=5))
+    dist.init_process_group("gloo", timeout=timedelta(minutes=5), device_id=device)
     partition = ExpertPartition(
         dist.get_world_size() * 2, dist.get_rank(), dist.get_world_size()
     )
@@ -49,7 +58,24 @@ def peers():
     dist.destroy_process_group()
 
 
-def _store(partition, device):
+@pytest.fixture(scope="module", params=["fabric", "posix_fd"])
+def handle_type(request, peers):
+    _, device = peers
+    try:
+        size = vmm.granularity(device.index, handle_type=request.param)
+        vmm.release_handle(vmm.allocate(size, device.index, handle_type=request.param))
+    except RuntimeError as error:
+        # A device may report fabric support without an IMEX channel.
+        pytest.skip(f"{request.param} handles are unavailable: {error}")
+    return request.param
+
+
+@pytest.fixture
+def make_store(peers, handle_type):
+    return lambda: _store(*peers, handle_type)
+
+
+def _store(partition, device, handle_type):
     return create_peer_weight_store(
         partition=partition,
         group=dist.group.WORLD,
@@ -57,6 +83,7 @@ def _store(partition, device):
         model_identity="peer-weights-test",
         pool_page_bytes=16 * 1024**2,
         copy_implementation="simple",
+        handle_type=handle_type,
         solution="cuda",
     )
 
@@ -67,10 +94,72 @@ def _values(first, count, width, layer, dtype, device):
     return ((ids * 17 + columns + layer * 13) % 113).to(dtype)
 
 
-@pytest.mark.parametrize("layers", [2, 3])
-def test_composite_weights_and_queued_forward_lifetime(peers, layers):
+def test_failed_import_closes_all_received_fds(
+    peers, make_store, handle_type, monkeypatch
+):
+    if handle_type != "posix_fd":
+        pytest.skip("Descriptor cleanup is specific to POSIX handles")
     partition, device = peers
-    store = _store(partition, device)
+    store = make_store()
+    received = []
+    recv_fds = socket.recv_fds
+    import_handle = vmm.import_handle
+    imports = 0
+
+    def receive(*args, **kwargs):
+        result = recv_fds(*args, **kwargs)
+        received.extend(result[1])
+        return result
+
+    def fail_second_import(shared, *, handle_type):
+        nonlocal imports
+        imports += 1
+        # The first receiving owner fails before it broadcasts its own FDs;
+        # other owners must report peer loss instead of a local CUDA error.
+        if partition.rank == 1 and imports == 2:
+            raise RuntimeError("injected CUDA import failure")
+        return import_handle(shared, handle_type=handle_type)
+
+    monkeypatch.setattr(socket, "recv_fds", receive)
+    monkeypatch.setattr(vmm, "import_handle", fail_second_import)
+    try:
+        store.publish_layer(
+            0,
+            tuple(
+                ExpertWeightShard(
+                    f"weight_{index}",
+                    _values(
+                        partition.first,
+                        partition.count,
+                        128,
+                        index,
+                        torch.uint8,
+                        device,
+                    ),
+                    False,
+                )
+                for index in range(3)
+            ),
+            layout="import-failure-test",
+        )
+        if partition.rank == 1:
+            with pytest.raises(RuntimeError, match="injected CUDA import failure"):
+                store.finalize()
+            assert received
+        else:
+            with pytest.raises(ConnectionError):
+                store.finalize()
+        for fd in received:
+            with pytest.raises(OSError):
+                os.fstat(fd)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("layers", [2, 3])
+def test_composite_weights_and_queued_forward_lifetime(peers, make_store, layers):
+    partition, device = peers
+    store = make_store()
     fields = (
         ("weight", 1048585, torch.uint8),
         ("scale", 524291, torch.float32),
@@ -190,9 +279,9 @@ def test_composite_weights_and_queued_forward_lifetime(peers, layers):
         store.acquire(0)
 
 
-def test_reader_must_be_released_before_slot_reuse(peers):
+def test_reader_must_be_released_before_slot_reuse(peers, make_store):
     partition, device = peers
-    store = _store(partition, device)
+    store = make_store()
     try:
         for layer in range(3):
             store.publish_layer(
@@ -223,9 +312,9 @@ def test_reader_must_be_released_before_slot_reuse(peers):
         store.close()
 
 
-def test_full_model_mapping_count(peers):
+def test_full_model_mapping_count(peers, make_store):
     partition, device = peers
-    store = _store(partition, device)
+    store = make_store()
     try:
         for layer in range(92):
             store.publish_layer(
@@ -270,9 +359,9 @@ def test_full_model_mapping_count(peers):
 
 
 @pytest.mark.parametrize("switch_stream", [False, True])
-def test_slot_reuse_waits_for_readers_across_streams(peers, switch_stream):
+def test_slot_reuse_waits_for_readers_across_streams(peers, make_store, switch_stream):
     partition, device = peers
-    store = _store(partition, device)
+    store = make_store()
     width = 1048585
     try:
         for layer in range(3):
@@ -322,5 +411,229 @@ def test_slot_reuse_waits_for_readers_across_streams(peers, switch_stream):
         torch.testing.assert_close(
             overwritten, torch.full_like(overwritten, 3), rtol=0, atol=0
         )
+    finally:
+        store.close()
+
+
+def _expected_full(partition, width, layer, *, bias: int, dtype, device):
+    return torch.cat(
+        [
+            _values(
+                rank * partition.count,
+                partition.count,
+                width,
+                layer + bias,
+                dtype,
+                device,
+            )
+            for rank in range(partition.size)
+        ],
+        dim=0,
+    )
+
+
+def test_online_weight_update_with_unaligned_edges_and_replicas(peers, make_store):
+    partition, device = peers
+    store = make_store()
+    # Unaligned expert byte size (not divisible by 2MB VMM granularity) exercises
+    # edge_intervals() alongside replicate=True scale tensors.
+    width = 1048585
+    try:
+        for layer in range(2):
+            store.publish_layer(
+                layer,
+                (
+                    ExpertWeightShard(
+                        "weight",
+                        _values(
+                            partition.first,
+                            partition.count,
+                            width,
+                            layer,
+                            torch.uint8,
+                            device,
+                        ),
+                        False,
+                    ),
+                    ExpertWeightShard(
+                        "scale",
+                        _values(
+                            partition.first,
+                            partition.count,
+                            8,
+                            layer,
+                            torch.float32,
+                            device,
+                        ),
+                        True,
+                    ),
+                ),
+                layout="online-update-test",
+            )
+        store.finalize()
+        weight_ptrs = [store.weights(l)["weight"].data_ptr() for l in range(2)]
+        scale_ptrs = [store.weights(l)["scale"].data_ptr() for l in range(2)]
+
+        store.prepare_weight_update()
+        for layer in range(2):
+            owned = store.owned_weights(layer)
+            owned["weight"].copy_(
+                _values(
+                    partition.first,
+                    partition.count,
+                    width,
+                    layer + 5,
+                    torch.uint8,
+                    device,
+                )
+            )
+            owned["scale"].copy_(
+                _values(
+                    partition.first,
+                    partition.count,
+                    8,
+                    layer + 5,
+                    torch.float32,
+                    device,
+                )
+            )
+        store.refresh_weights()
+
+        assert [store.weights(l)["weight"].data_ptr() for l in range(2)] == weight_ptrs
+        assert [store.weights(l)["scale"].data_ptr() for l in range(2)] == scale_ptrs
+
+        for layer in range(2):
+            store.acquire(layer)
+            torch.testing.assert_close(
+                store.weights(layer)["weight"],
+                _expected_full(
+                    partition, width, layer, bias=5, dtype=torch.uint8, device=device
+                ),
+                rtol=0,
+                atol=0,
+            )
+            torch.testing.assert_close(
+                store.weights(layer)["scale"],
+                _expected_full(
+                    partition, 8, layer, bias=5, dtype=torch.float32, device=device
+                ),
+                rtol=0,
+                atol=0,
+            )
+            store.release(layer)
+        torch.cuda.synchronize()
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("backup", [True, False])
+def test_release_and_resume_storage_preserves_addresses(peers, make_store, backup):
+    partition, device = peers
+    store = make_store()
+    width = 1048585
+    try:
+        for layer in range(2):
+            store.publish_layer(
+                layer,
+                (
+                    ExpertWeightShard(
+                        "weight",
+                        _values(
+                            partition.first,
+                            partition.count,
+                            width,
+                            layer,
+                            torch.uint8,
+                            device,
+                        ),
+                        False,
+                    ),
+                ),
+                layout="sleep-wake-test",
+            )
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        # The first barrier runs in finalize(). With a device-bound Gloo group,
+        # a plain dist.barrier() allocates its CUDA dummy tensor there, so a
+        # baseline taken after finalize() would hide that allocation.
+        allocated_before_finalize = torch.cuda.memory_allocated(device)
+        store.finalize()
+        ptrs = [store.weights(l)["weight"].data_ptr() for l in range(2)]
+        assert not store.released
+
+        for layer in range(2):
+            store.acquire(layer)
+            torch.testing.assert_close(
+                store.weights(layer)["weight"],
+                _expected_full(
+                    partition, width, layer, bias=0, dtype=torch.uint8, device=device
+                ),
+                rtol=0,
+                atol=0,
+            )
+            store.release(layer)
+        torch.cuda.synchronize()
+
+        # ProcessGroup::barrier reuses a process-wide dummy tensor, so active
+        # bytes are order-dependent. The cumulative counter catches every
+        # fresh allocation even when the static already holds a block.
+        allocations_before = torch.cuda.memory_stats(device)[
+            "allocated_bytes.all.allocated"
+        ]
+        store.release_storage(backup=backup)
+        assert (
+            torch.cuda.memory_stats(device)["allocated_bytes.all.allocated"]
+            == allocations_before
+        )
+        torch.cuda.empty_cache()
+        assert torch.cuda.memory_allocated(device) <= allocated_before_finalize
+        assert store.released
+        assert store.physical_bytes == 0
+        assert store.staging_bytes == 0
+        if not backup:
+            # torch_memory_saver(discard) wipes device-side weight-region
+            # buffers before resume; verify resume_storage resets sequence flags.
+            store._flags.values.zero_()
+            torch.cuda.synchronize()
+
+        store.resume_storage(backup=backup)
+        assert not store.released
+        assert store.physical_bytes > 0
+        assert store.staging_bytes > 0
+        assert [store.weights(l)["weight"].data_ptr() for l in range(2)] == ptrs
+
+        bias = 0
+        if not backup:
+            bias = 9
+            store.prepare_weight_update()
+            for layer in range(2):
+                store.owned_weights(layer)["weight"].copy_(
+                    _values(
+                        partition.first,
+                        partition.count,
+                        width,
+                        layer + bias,
+                        torch.uint8,
+                        device,
+                    )
+                )
+            store.refresh_weights()
+
+        for layer in range(2):
+            store.acquire(layer)
+            torch.testing.assert_close(
+                store.weights(layer)["weight"],
+                _expected_full(
+                    partition, width, layer, bias=bias, dtype=torch.uint8, device=device
+                ),
+                rtol=0,
+                atol=0,
+            )
+            store.release(layer)
+        torch.cuda.synchronize()
+
+        # Closing while released must succeed cleanly.
+        store.release_storage(backup=False)
+        assert store.released
     finally:
         store.close()

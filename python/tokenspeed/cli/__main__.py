@@ -38,38 +38,18 @@ def _split_host_port(raw_argv: list[str]) -> tuple[list[str], str, int]:
     return split.engine, host, port
 
 
-def _serve_asr(raw_argv: list[str]) -> None:
-    """``ts serve`` for Whisper: audio in, transcript out via asr_http.
+def _unsupported_runtime(runtime: str) -> None:
+    """Refuse a runtime that needs the in-process Python engine.
 
-    SMG's gRPC transcription adapter currently supports Qwen3-ASR only; Whisper
-    needs log-mel features beside the decoder prompt, so this path owns the
-    OpenAI-compatible /v1/audio/transcriptions HTTP surface in-process.
+    Whisper (ASR) and pooling (embedding) checkpoints were served by the
+    in-process ``Engine``, which the upstream Rust control plane replaced;
+    neither has a path on the engine host yet.
     """
-    from tokenspeed.runtime.entrypoints.asr_http import serve
-
-    engine_args, host, port = _split_host_port(raw_argv)
-    print(f"[ts serve] asr server on http://{host}:{port}")
-    serve(engine_args, host=host, port=port)
-
-
-def _serve_embed(raw_argv: list[str]) -> None:
-    """``ts serve`` for pooling checkpoints: text in, one vector out.
-
-    SMG's direct ZMQ lane has no embedding request ("ZMQ backend does not
-    support embeddings yet"), so, like ASR, this path owns the
-    OpenAI-compatible /v1/embeddings HTTP surface in-process.
-    """
-    from tokenspeed.cli._argsplit import split_argv
-    from tokenspeed.runtime.entrypoints.embedding_server import serve
-    from tokenspeed.runtime.utils.server_args import prepare_server_args
-
-    engine_args, host, port = _split_host_port(raw_argv)
-    gateway = list(split_argv(raw_argv).gateway)
-    api_key = None
-    if "--api-key" in gateway:
-        api_key = gateway[gateway.index("--api-key") + 1]
-    print(f"[ts serve] embedding server on http://{host}:{port}")
-    serve(prepare_server_args(engine_args), host=host, port=port, api_key=api_key)
+    raise SystemExit(
+        f"[ts serve] the {runtime} runtime is not supported in this build: it "
+        "needs the in-process Python engine, which the Rust engine host "
+        "replaced. Serve this checkpoint with an earlier UnieInfra release."
+    )
 
 
 def _serve_diffusion(raw_argv: list[str]) -> None:
@@ -103,12 +83,8 @@ def _serve(args: argparse.Namespace, raw_argv: list[str]) -> None:
                 model = raw_argv[idx + 1]
         runtime = resolve_serving_runtime(model) if model else "generate"
         print(f"[ts serve] runtime: {runtime} -- {describe_runtime(runtime)}")
-        if runtime == "asr":
-            _serve_asr(raw_argv)
-            return
-        if runtime == "embed":
-            _serve_embed(raw_argv)
-            return
+        if runtime in ("asr", "embed"):
+            _unsupported_runtime(runtime)
         if runtime == "diffusion":
             _serve_diffusion(raw_argv)
             return

@@ -213,15 +213,7 @@ def test_spans_hold_through_chunking_prefix_hit_and_sliding_holes():
             if row < num_extends and extend_prefix_lens[row] + input_lengths[row] < (
                 prefill_lengths[row]
             ):
-                # An intermediate prefill chunk produces no token, but its
-                # forward has landed: report it with an empty ExtendResult, as
-                # the runtime's output processor does, so the scheduler stops
-                # counting it as in flight.
-                landed = ts.ForwardEvent.ExtendResult()
-                landed.request_id = rid
-                events.add_event(landed)
-                num_events += 1
-                continue
+                continue  # an intermediate prefill chunk produces no token
             result = ts.ForwardEvent.ExtendResult()
             result.request_id = rid
             generated[rid] += 1

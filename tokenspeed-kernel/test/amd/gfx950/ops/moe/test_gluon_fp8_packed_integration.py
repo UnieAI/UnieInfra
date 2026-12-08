@@ -45,7 +45,6 @@ def _plan(**changes: object) -> dict:
         "input_dtype": torch.bfloat16,
         "activation": "swiglu",
         "routing_mode": "precomputed_topk",
-        "ep_token_layout": None,
         "a2a_backend": "none",
         "ep_size": 4,
         "ispp": 2048,

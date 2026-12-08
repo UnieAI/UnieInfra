@@ -34,7 +34,9 @@ from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import Priority, register_kernel
 
 try:
-    from tokenspeed_kernel.ops.attention.dsv4._cute_dsl import sparse_mma as _sparse_mma
+    from tokenspeed_kernel.ops.attention.dsv41._sm120 import (
+        cute_sparse_mma as _sparse_mma,
+    )
 except ImportError:
     _sparse_mma = None
 

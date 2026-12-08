@@ -40,6 +40,7 @@ from tokenspeed.runtime.execution.slot_state import (
     unpack_slot_rows,
     write_prepared_marker,
 )
+from tokenspeed.runtime.sampling.prefill import PrefillSamplingState
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -52,8 +53,8 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ, TreeVerifyBatch
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
+from tokenspeed.runtime.sampling.registry import DEFAULT_RANDOM_SEED
 
-DEFAULT_RANDOM_SEED = 48
 CUDA_GRAPH_VARIANT_DEFAULT = "default"
 SPECULATIVE_ACCEPT_THRESHOLD_SINGLE = 1.0
 SPECULATIVE_ACCEPT_THRESHOLD_ACC = 1.0
@@ -78,8 +79,9 @@ class SamplingBackendConfig:
     # Draft-prob rejection sampling: the FlashInfer backends gather the step
     # drafters' recorded distributions by pool index into a persistent
     # [max_pad_bs, N, vocab] fp32 buffer, and the triton backend reads the
-    # DFlash2 walk's sparse q (SamplingBatchInfo.draft_q) in place; both run
-    # coin * q(x) < p(x) instead of the target-only rule. Selects the verify
+    # recorded distributions or the DFlash2 walk's sparse q
+    # (SamplingBatchInfo.draft_q) in place; both run coin * q(x) < p(x)
+    # instead of the target-only rule. Selects the verify
     # rule, so it is explicit.
     enable_speculative_sampling: bool
 
@@ -90,9 +92,18 @@ class SamplingBackendConfig:
     # Selected-token logprob recipe (see
     # ServerArgs.logprob_order). Behaviour-selecting, so no default either.
     logprob_order: str
+    # Packed CSR vs fixed-width speculative verification. Behaviour-selecting,
+    # so every constructor names it explicitly.
+    enable_packed_verify: bool
 
     # Only ascend_full applies the optional top-p candidate truncation.
     npu_sampling_top_p_top_k_cap: bool = False
+
+    # Sampled draft trees (--enable-speculative-sampling with a draft tree):
+    # verify accepts each tree by recursive rejection against its q table
+    # (TreeVerifyBatch.draft_q). The triton backend sizes its tree scratch by
+    # it; the FlashInfer backends always hold theirs. Off when no tree samples.
+    sampled_draft_trees: bool = False
 
     enable_nan_detection: bool = False
 
@@ -162,6 +173,10 @@ class SamplingBackendConfig:
                 server_args.enable_speculative_sampling
                 and not server_args.speculative_draft_tree
             ),
+            sampled_draft_trees=(
+                server_args.enable_speculative_sampling
+                and server_args.speculative_draft_tree
+            ),
             spec_reject_draft_prob_threshold=(
                 server_args.spec_reject_draft_prob_threshold
             ),
@@ -174,6 +189,7 @@ class SamplingBackendConfig:
             random_seed=random_seed,
             tp_group=tp_group,
             enable_tp_sync=not server_args.disable_sampling_tp_sync,
+            enable_packed_verify=server_args.enable_dsv41_adaptive_dspark,
         )
 
 
@@ -198,6 +214,11 @@ class SamplingBackend(ABC):
     # Admission checks this exclusive bound. None means the backend handles
     # every positive finite top_k itself, before writing device scalars.
     top_k_exclusive_max: int | None = 128
+    # Backends whose verify() takes draft trees (tree=TreeVerifyBatch).
+    supports_tree_verify: bool = False
+    # Packed target rows use query_start_loc CSR offsets; candidates and
+    # outputs retain their fixed per-request width (see verify()).
+    supports_packed_verify: bool = False
 
     # Subclasses that hold per-pool-idx state (scalars like temperature /
     # top_k, plus large rows like _counts / _logit_bias) flip this to True
@@ -220,6 +241,7 @@ class SamplingBackend(ABC):
     def __init__(self, config: SamplingBackendConfig) -> None:
 
         self.config = config
+        self._prefill_state: PrefillSamplingState | None = None
         if (
             config.enable_output_cumulative_probs
             and not self._SUPPORTS_OUTPUT_CUMULATIVE_PROBS
@@ -428,7 +450,9 @@ class SamplingBackend(ABC):
 
         Args:
             dtype: The shard logits' dtype, as the processor hands them over.
-            columns: Vocabulary columns per shard.
+            columns: Real vocabulary columns of the narrowest shard: every
+                shard's, or the last one's where the vocabulary ends inside
+                the padded head.
             tp_size: Ranks the vocabulary is sharded over.
         """
         from tokenspeed_kernel.ops.sampling import (
@@ -486,6 +510,11 @@ class SamplingBackend(ABC):
             "vocab-shard sampling to warm"
         )
 
+    def reads_sparse_draft_q(self) -> bool:
+        """Whether ``verify`` reads DFlash2's sparse ``RuntimeStates.future_draft_q``
+        rather than the dense ``RuntimeStates.draft_probs`` rows."""
+        return False
+
     def reads_only_argmax(self) -> bool:
         """Whether ``sample`` and ``verify`` need nothing of the target logits
         but each row's argmax, which they then take from
@@ -512,7 +541,7 @@ class SamplingBackend(ABC):
         raise NotImplementedError(
             f"{type(self).__name__} has no draft-prob verify; "
             "--enable-speculative-sampling needs the flashinfer, "
-            "flashinfer_full or sonic sampling backend (triton for DFLASH)"
+            "flashinfer_full, sonic or triton sampling backend"
         )
 
     def coupled_draft_pools(self) -> SpeculativeSamplingPools:
@@ -547,6 +576,23 @@ class SamplingBackend(ABC):
             ):
                 continue
             dist.broadcast(t, src=self._tp_src_global_rank, group=self._tp_pg)
+
+    def set_prefill_chunks(
+        self,
+        prefix_lengths: Sequence[int],
+        input_lengths: Sequence[int],
+        prompt_lengths: Sequence[int],
+    ) -> None:
+        """Describe the next step's leading prefill rows before prepare_step.
+
+        An unfinished chunk's provisional sample is discarded. Backends can
+        use the host lengths to avoid committing RNG or token history for it.
+        """
+
+        if self._prefill_state is not None:
+            self._prefill_state.set_chunks(
+                prefix_lengths, input_lengths, prompt_lengths
+            )
 
     def prepare_step(
         self,
@@ -599,6 +645,8 @@ class SamplingBackend(ABC):
             self._batch_composition_epoch += 1
         self._last_step_admission_ids = step_admission_ids
 
+        if self._prefill_state is not None:
+            self._prefill_state.prepare(capture=False)
         self._prepare_step_hook(
             num_tokens_per_req=num_tokens_per_req,
             bs=len(request_pool_indices),
@@ -612,6 +660,8 @@ class SamplingBackend(ABC):
         capture so captured operations read initialized persistent storage.
         """
         self._prepare_synthetic_acceptance()
+        if self._prefill_state is not None:
+            self._prefill_state.prepare(capture=True)
         self._prepare_step_hook(
             num_tokens_per_req=num_tokens_per_req,
             bs=bs,
@@ -819,9 +869,6 @@ class SamplingBackend(ABC):
             cpu_pack[self._predict_max : self._predict_max + n_l],
         )
 
-    # Backends whose verify() takes draft trees (tree=TreeVerifyBatch).
-    supports_tree_verify: bool = False
-
     @abstractmethod
     def sample(
         self,
@@ -837,7 +884,21 @@ class SamplingBackend(ABC):
         candidates: torch.Tensor,
         *,
         tree: TreeVerifyBatch | None,
+        query_start_loc: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Verify each request's draft window; ``tree`` is the draft tree
-        (``None`` for a chain) and needs ``supports_tree_verify``; a tree
-        verify leaves its agreed path in ``accepted_path``."""
+        """Verify each request's draft window.
+
+        ``tree`` is the draft tree (``None`` for a chain) and requires
+        ``supports_tree_verify``; tree verification leaves its agreed path
+        in ``accepted_path``.
+
+        Only backends declaring ``supports_packed_verify`` accept
+        ``query_start_loc``: ``[bs + 1]`` CSR offsets into the target logits.
+        Request i uses rows ``[query_start_loc[i], query_start_loc[i + 1])``;
+        trailing logits rows may be graph padding. Candidates remain
+        ``[bs, N]`` at the native width, and outputs remain flat ``[bs * N]``
+        tokens plus ``[bs]`` accepted lengths, including the residual or bonus
+        token. Only each output's accepted prefix is valid. Unsupported
+        backends must reject packed offsets rather than ignore them; callers
+        omit the keyword for backends that do not declare the capability.
+        """

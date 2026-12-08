@@ -43,11 +43,9 @@ _NARROW_BLOCK_W = 16
 # Every call tiles 32 rows, so a row's arithmetic never depends on M.
 _BLOCK_T = 32
 _BLOCK_K = 256
-_NUM_STAGES = 4
 # Per (device, N, K): calls of one shape run in stream order.
 _COUNTERS: dict[tuple[torch.device, int, int], torch.Tensor] = {}
 _SM_COUNTS: dict[torch.device, int] = {}
-_SMEM_OPTIN: dict[torch.device, int] = {}
 
 
 @triton.jit
@@ -151,30 +149,14 @@ def _splits(tiles: int, k: int) -> int:
 def _weight_rows_per_program(programs: int, device: torch.device) -> int:
     """16 weight rows per program where four times the 64-row launch still
     fits one wave (a router's 384 rows: 36 -> 144 programs, 6.0 -> 3.9 us on
-    B300), else 64; bigger launches gain nothing from narrower tiles. A device
-    whose shared memory cannot hold the 64-row tile's pipeline (SM120 offers
-    99 KiB, the tile needs 144 KiB) always takes 16: the K splits are those of
-    64-row tiles either way, so the bits are the same."""
+    B300), else 64; bigger launches gain nothing from narrower tiles."""
     sms = _SM_COUNTS.get(device)
     if sms is None:
         sms = _SM_COUNTS[device] = torch.cuda.get_device_properties(
             device
         ).multi_processor_count
     narrow = _BLOCK_W // _NARROW_BLOCK_W
-    if programs * narrow <= sms or not _fits_shared_memory(_BLOCK_W, device):
-        return _NARROW_BLOCK_W
-    return _BLOCK_W
-
-
-def _fits_shared_memory(block_w: int, device: torch.device) -> bool:
-    """Whether the kernel's ``block_w``-row tile fits one block's shared
-    memory: ``_NUM_STAGES`` weight tiles plus the activation tile."""
-    limit = _SMEM_OPTIN.get(device)
-    if limit is None:
-        limit = _SMEM_OPTIN[device] = torch.cuda.get_device_properties(
-            device
-        ).shared_memory_per_block_optin
-    return (_NUM_STAGES * block_w + _BLOCK_T) * _BLOCK_K * 2 <= limit
+    return _NARROW_BLOCK_W if programs * narrow <= sms else _BLOCK_W
 
 
 def skinny_mm_supported(x: torch.Tensor, weight: torch.Tensor) -> bool:
@@ -261,7 +243,7 @@ def skinny_mm(
         HAS_BIAS=bias is not None,
         ENABLE_PDL=enable_pdl,
         num_warps=4 if block_w == _BLOCK_W else 2,
-        num_stages=_NUM_STAGES,
+        num_stages=4,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
     return out

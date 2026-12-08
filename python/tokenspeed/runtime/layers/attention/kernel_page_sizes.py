@@ -50,14 +50,10 @@ MLA_PAGE_SIZE = 64
 MSA_PAGE_SIZE = 128
 TRTLLM_MHA_PAGE_SIZE = 64
 
+# The gfx950 Gluon MHA decode kernels (tokenspeed_kernel/ops/attention/mha/
+# gluon.py: page_size {64}) stream one 64-token page per tile.
+GLUON_MHA_DECODE_PAGE_SIZE = 64
+
 # Constrained kernels: default within the supported set.
 TRTLLM_MLA_DEFAULT_PAGE_SIZE = 64
 TOKENSPEED_MLA_DEFAULT_PAGE_SIZE = 64
-
-
-# --- definitions restored from the pre-merge branch (D3-3) ---
-
-# DeepSeek V4 kernels consume compressed-KV pages spanning this many raw
-# tokens (256 / compress_ratio rows per page). The V4 cache spec and the
-# model's default prefix granularity both derive from it.
-DEEPSEEK_V4_PAGE_SIZE = 256

@@ -238,7 +238,7 @@ class OrdinaryRecipe(CacheRecipe):
         """The block span, so it holds whole pages of every kernel reading it.
 
         That is the lcm of a fixed-page leaf's page (the registry pins it on
-        the side's config), the MSA sparse page, and the MXFP8 scale tile,
+        the side's config), the MSA sparse page, and the MHA MXFP8 scale tile,
         never below ``_MIN_PREFIX_GRANULARITY``.
         """
         configs = [self.attn_config]
@@ -248,7 +248,11 @@ class OrdinaryRecipe(CacheRecipe):
         pages += [c.kernel_page_size for c in configs if c.kernel_page_size is not None]
         if self.family == "msa":
             pages.append(MSA_PAGE_SIZE)
-        if any(c.kv_cache_mxfp8 for c in configs):
+        # Packed latent rows carry their scales inline, without a page-scale tile.
+        if any(
+            c.kv_cache_mxfp8 and not c.component(SoftmaxAttnConfig).is_latent_kv
+            for c in configs
+        ):
             pages.append(MXFP8_KV_SCALE_TILE_TOKENS)
         return math.lcm(*pages)
 
@@ -387,8 +391,8 @@ def _config_layer_fields(
     prefix_granularity: int,
     layer_id: int,
     local_layer_id: int,
-    group_id: str,
     occurrence: int,
+    group_id: str | None = None,
 ) -> tuple[CacheFieldSpec, ...]:
     """What one layer costs, dispatched on the config that owns the layer.
 
@@ -406,8 +410,13 @@ def _config_layer_fields(
             index_k_field(config, rows, layer_id),
         )
     if isinstance(spec, MSAConfig):
-        fields = _mha_layer_fields(
-            config, rows, layer_id, local_layer_id, group_id, occurrence
+        fields = mha_layer_fields(
+            config,
+            rows,
+            layer_id,
+            occurrence,
+            local_layer_id=local_layer_id,
+            group_id=group_id,
         )
         if local_layer_id in spec.sparse_layer_ids:
             fields += (index_k_field(config, rows, layer_id),)
@@ -415,13 +424,18 @@ def _config_layer_fields(
     if isinstance(spec, MLAConfig):
         return _mla_layer_fields(config, rows, layer_id, occurrence)
     if isinstance(spec, MHAConfig):
-        return _mha_layer_fields(
-            config, rows, layer_id, local_layer_id, group_id, occurrence
+        return mha_layer_fields(
+            config,
+            rows,
+            layer_id,
+            occurrence,
+            local_layer_id=local_layer_id,
+            group_id=group_id,
         )
     raise TypeError(f"no ordinary cache recipe for {type(spec).__name__}")
 
 
-def _mha_layer_geometry(spec, local_layer_id: int) -> tuple[int, int]:
+def _mha_layer_geometry(spec, local_layer_id: int | None) -> tuple[int, int]:
     """This layer's ``(kv_heads, head_dim)`` AFTER TP sharding.
 
     The uniform default reads the one model-wide ``num_kv_heads`` / ``head_dim``
@@ -430,7 +444,9 @@ def _mha_layer_geometry(spec, local_layer_id: int) -> tuple[int, int]:
     ``layer_kv_geometry`` -- full-attention layers at 4 x 512, sliding at
     16 x 256 -- so a mixed-head_dim model pages each layer at its true width.
     """
-    geometry = getattr(spec, "layer_kv_geometry", None)
+    geometry = (
+        None if local_layer_id is None else getattr(spec, "layer_kv_geometry", None)
+    )
     if geometry is None:
         return max(spec.num_kv_heads // spec.attn_tp_size, 1), spec.head_dim
     kv_heads, head_dim = geometry[local_layer_id]
@@ -460,6 +476,26 @@ def _mha_layer_fields(
     local_layer_id: int,
     group_id: str,
     occurrence: int,
+):
+    """Per-layer-geometry form of :func:`mha_layer_fields` (gemma-4)."""
+    return mha_layer_fields(
+        config,
+        rows,
+        layer_id,
+        occurrence,
+        local_layer_id=local_layer_id,
+        group_id=group_id,
+    )
+
+
+def mha_layer_fields(
+    config,
+    rows: int,
+    layer_id: int,
+    occurrence: int,
+    *,
+    local_layer_id: int | None = None,
+    group_id: str | None = None,
 ):
     """One MHA layer's K/V pages, with mxfp8 scale planes when enabled."""
     spec = config.component(SoftmaxAttnConfig)
@@ -507,12 +543,12 @@ def _mla_layer_fields(config, rows: int, layer_id: int, occurrence: int):
     if rows <= 0:
         raise ValueError("MLA full-attention geometry must be positive")
     if config.kv_cache_quant_method != "per_token_head":
-        latent_width = spec.kv_lora_rank + spec.qk_rope_head_dim
+        row_elements = spec.cache_row_elements(config)
         return (
             CacheFieldSpec(
                 f"layer.{layer_id}.latent_kv",
                 f"slot.{occurrence}",
-                (rows, 1, latent_width),
+                (rows, 1, row_elements),
                 scatter_stored_dtype_name(config.kv_cache_dtype),
             ),
         )

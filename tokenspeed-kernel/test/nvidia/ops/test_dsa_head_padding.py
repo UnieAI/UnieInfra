@@ -26,31 +26,11 @@ import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.attention.dsa import torch_dsa_sparse_attention
 from tokenspeed_kernel.ops.attention.dsa import dsa_decode, dsa_prefill
-from tokenspeed_kernel.platform import current_platform
-from tokenspeed_kernel.registry import KernelRegistry
 
-
-def _trtllm_dsa_offered() -> bool:
-    platform = current_platform()
-    return all(
-        KernelRegistry.get().get_for_operator(
-            "attention", op, platform=platform, solution="flashinfer_trtllm"
-        )
-        for op in ("dsa_prefill", "dsa_decode")
-    )
-
-
-pytestmark = [
-    pytest.mark.skipif(
-        not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
-        reason="requires Blackwell",
-    ),
-    pytest.mark.skipif(
-        not _trtllm_dsa_offered(),
-        reason="the flashinfer_trtllm DSA solution is offered on SM100-family GPUs "
-        "only (it pads heads to TRT-LLM's head gap); SM120 runs other solutions",
-    ),
-]
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
+    reason="requires Blackwell",
+)
 
 
 @pytest.mark.parametrize("heads", [65, 96, 127])

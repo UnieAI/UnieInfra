@@ -54,6 +54,10 @@ class DeepseekV41TextConfig(PretrainedConfig):
         self.num_hash_layers = 0
         self.n_group = 1
         self.topk_group = 1
+        # Optional derived-checkpoint extension: layers whose input residual
+        # gets a learned/edited constant vector ``layers.N.residual_bias``
+        # added to every HC stream. Absent in the original release.
+        self.residual_bias_layer_ids = list(kwargs.get("residual_bias_layer_ids", []))
 
     @property
     def kv_source_layers(self):

@@ -304,9 +304,10 @@ def _extend_warmup_cases():
 
     FP8 caches run the products on the F8F6F4 MFMA, a separate set of
     variants. Head dim 256 (24 query heads over 4 KV heads) runs
-    single-buffered."""
+    single-buffered. Head dim 512 (16 query heads over 2 KV
+    heads) has one BF16 full-attention tile."""
     bf16, fp8 = torch.bfloat16, torch.float8_e4m3fn
-    heads = {"hd64": (16, 2, 64), "hd256": (24, 4, 256)}
+    heads = {"hd64": (16, 2, 64), "hd256": (24, 4, 256), "hd512": (16, 2, 512)}
     cases = [
         ("hd64", -1, bf16),
         ("hd64", -1, fp8),
@@ -316,6 +317,7 @@ def _extend_warmup_cases():
         ("hd256", 127, bf16),
         ("hd64", 2047, bf16),
         ("hd256", 2047, fp8),
+        ("hd512", -1, bf16),
     ]
     return [
         pytest.param(

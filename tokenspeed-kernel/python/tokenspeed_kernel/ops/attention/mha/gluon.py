@@ -291,3 +291,37 @@ if current_platform().is_amd:
             # every choice at startup rather than on a later request's forward.
             _extend_warmup_impl(*args, **kwargs)
         return _extend_impl(*args, **kwargs)
+
+    # Head dim 512 (Gemma 4 full-attention layers) is its own registration: it
+    # runs one 64-row tile on the 16x16x32 MFMA, and only BF16 causal full
+    # attention without sinks has been validated.
+    @register_kernel(
+        "attention",
+        "mha_extend_with_kvcache",
+        name="gluon_mha_extend_hd512_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=format_signatures(
+            ("q", "k_cache", "v_cache"),
+            "dense",
+            {torch.bfloat16},
+        ),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "head_dim": frozenset({512}),
+            "page_size": frozenset({64}),
+            "is_causal": frozenset({True}),
+            "logit_cap": frozenset({False}),
+            "return_lse": frozenset({False, True}),
+            "sinks": frozenset({False}),
+            "sliding_window": frozenset({False}),
+        },
+    )
+    def gluon_mha_extend_hd512_gfx950(*args, enable_pdl: bool = False, **kwargs):
+        if is_warming_up():
+            _extend_warmup_impl(*args, **kwargs)
+        return _extend_impl(*args, **kwargs)

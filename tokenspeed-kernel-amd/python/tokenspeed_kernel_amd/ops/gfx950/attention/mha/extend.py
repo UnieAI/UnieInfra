@@ -132,6 +132,14 @@ _CACHE_ALIGN_BYTES = gl.constexpr(16)
 # picks it by _use_warp_pipeline rather than by query length.
 _EXTEND_TILES = ((64, 2), (128, 4), (256, 8))
 _WARP_PIPELINE_NUM_WARPS = 8
+# Head dim 512 (Gemma 4 full-attention layers) has one tile: 64 rows over 4 waves
+# on the 16x16x32 MFMA, 16 rows a wave. The accumulator is 128 VGPRs a lane (264
+# to 268 VGPRs in all, no spills). The 32-row-a-wave tiles need 256 accumulator
+# VGPRs and spill hundreds; an 8-wave tile would take the warp-pipelined loop,
+# which is head dim 64 only. K and V take 135 KB of the 160 KB of LDS, so one
+# work-group runs on a CU. Only BF16 causal full attention without sinks.
+_HEAD_DIM_512 = 512
+_HEAD_DIM_512_TILE = (64, 4)
 # Limits of the 8-wave tile (see _use_warp_pipeline): the shortest cached
 # prefix and sliding window, in keys, and the most rounds of work-groups a
 # sliding-window launch may take. Measured on MI355X with 16 query and 2 KV
@@ -326,7 +334,7 @@ class ExtendConfig:
         KV_DTYPE,
         q_strides,
     ):
-        assert HEAD_DIM in (64, 128, 256)
+        assert HEAD_DIM in (64, 128, 256, 512)
         assert BLOCK_N == PAGE_SIZE
         assert N_HEADS % N_KV_HEADS == 0
         padded_group_size = triton.next_power_of_2(N_HEADS // N_KV_HEADS)
@@ -351,7 +359,11 @@ class ExtendConfig:
             IS_FP8,
             KV_DTYPE,
             num_warps=NUM_WARPS,
-            instr_shape=[32, 32, 64] if IS_FP8 else [32, 32, 16],
+            instr_shape=(
+                [32, 32, 64]
+                if IS_FP8
+                else ([16, 16, 32] if HEAD_DIM == 512 else [32, 32, 16])
+            ),
         )
 
         self.N_HEADS = gl.constexpr(N_HEADS)
@@ -392,6 +404,11 @@ class ExtendConfig:
                 [NUM_WARPS, 1],
                 [1, 0],
             )
+        if HEAD_DIM == 512:
+            # Converting the fp32 tile to the blocked store layout takes
+            # BLOCK_M * 512 * 4 bytes of LDS scratch (256 KB at 128 rows), more than
+            # the K/V buffers leave. Store straight from the MFMA layout.
+            store_layout = pv_layout
         self.load_layout = gl.constexpr(load_layout)
         self.store_layout = gl.constexpr(store_layout)
         self.k_smem_layout = gl.constexpr(k_smem_layout)
@@ -1850,6 +1867,16 @@ def _extend(
             f"{k_cache.data_ptr():#x} / {v_cache.data_ptr():#x}"
         )
     head_dim = q.shape[2]
+    if head_dim == _HEAD_DIM_512 and not (
+        q.dtype == k_cache.dtype == v_cache.dtype == torch.bfloat16
+        and is_causal
+        and window_left < 0
+        and sinks is None
+    ):
+        raise ValueError(
+            "gluon_mha_extend_gfx950 serves head dim 512 only for BF16 causal full "
+            "attention without sinks"
+        )
     n_heads = q.shape[1]
     n_kv_heads = k_cache.shape[2]
     group_size = n_heads // n_kv_heads
@@ -1866,6 +1893,8 @@ def _extend(
         window_left=window_left,
     )
     tile = _select_extend_tile(max_seqlen_q, group_size, warp_pipeline)
+    if head_dim == _HEAD_DIM_512:
+        tile = _extend_tile(*_HEAD_DIM_512_TILE, group_size)
     block_q = tile[1]
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(head_dim)
@@ -2082,11 +2111,14 @@ def _extend(
             element_size=k_cache.element_size(),
             window_left=window_left,
         )
-        tiles = {
-            _extend_tile(m, w, group_size)
-            for m, w in _EXTEND_TILES
-            if w != _WARP_PIPELINE_NUM_WARPS or pipeline_supported
-        }
+        if head_dim == _HEAD_DIM_512:
+            tiles = {_extend_tile(*_HEAD_DIM_512_TILE, group_size)}
+        else:
+            tiles = {
+                _extend_tile(m, w, group_size)
+                for m, w in _EXTEND_TILES
+                if w != _WARP_PIPELINE_NUM_WARPS or pipeline_supported
+            }
         split_counts = {n % 16 == 0: n for n in range(2, MAX_KV_SPLITS + 1)}
         # Compiling needs only their dtype and alignment, not their size.
         mid_o, mid_lse = split_buffers(1, MAX_KV_SPLITS)
